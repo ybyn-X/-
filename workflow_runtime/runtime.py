@@ -1,0 +1,136 @@
+"""Durable submission, background execution and a draining async host lifetime."""
+import asyncio
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from .agent_binding import invoke_agent, needs_workspace
+from .compiler import GraphContext, compile_workflow
+from .contracts import StoreUnavailable, TaskHandle, TaskRecord, WorkflowError
+from .definition import RuntimePolicies, WorkflowDefinition, encode_json, prepare_inputs
+from .host import open_host_store
+from .journal import Journal, RunContext
+from .lifecycle import Lifecycle
+from .sqlite_store import WorkflowReader
+
+
+class NodeFailure(Exception):
+    def __init__(self, context):
+        self.context = context
+
+
+class WorkflowRuntime(WorkflowReader):
+    def __init__(self, definitions, data_dir, store, epoch, policies):
+        super().__init__(data_dir)
+        self.policies = policies
+        self.journal = Journal(store)
+        self.lifecycle = Lifecycle(self.journal, epoch)
+        self._topics = {}
+        for definition in definitions:
+            if definition.topic in self._topics:
+                raise ValueError(f'duplicate topic: {definition.topic}')
+            graph = compile_workflow(definition)
+            required = [needs_workspace(node.agent_name, policies) for node in definition.nodes]
+            self._topics[definition.topic] = definition, graph, definition.requires_workspace or any(required)
+        self._pending: dict[str, asyncio.Task] = {}
+        self._uncommitted: set[str] = set()
+        self._admissions: set[asyncio.Task] = set()
+        self._closed = False
+
+    async def submit(self, topic: str, inputs: dict, *, workspace_root: Path | str | None = None) -> TaskHandle:
+        if self._closed:
+            raise WorkflowError('RUNTIME_CLOSED')
+        if topic not in self._topics:
+            raise WorkflowError('UNKNOWN_TOPIC')
+        definition, graph, required = self._topics[topic]
+        inputs = prepare_inputs(definition, inputs)
+        workspace = None
+        try:
+            if workspace_root is not None:
+                if workspace_root == '':
+                    raise ValueError
+                workspace = Path(workspace_root).resolve(strict=True)
+            if (required and workspace is None) or (workspace is not None and not workspace.is_dir()):
+                raise ValueError
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            raise WorkflowError('INVALID_WORKSPACE') from exc
+
+        async def admit():
+            ctx = RunContext(uuid4().hex)
+            await self.lifecycle.accept(ctx, topic)
+            job = asyncio.create_task(self._execute(ctx, definition, graph, inputs, workspace))
+            self._pending[ctx.task_id] = job
+            job.add_done_callback(lambda completed: self._finished(ctx.task_id, completed))
+            return TaskHandle(ctx.task_id, topic)
+
+        # Cancellation of the submitter must not strand a committed acceptance.
+        admission = asyncio.create_task(admit())
+        self._admissions.add(admission)
+        admission.add_done_callback(self._admissions.discard)
+        return await asyncio.shield(admission)
+
+    def _finished(self, task_id, job):
+        self._pending.pop(task_id)
+        if job.exception() is not None:
+            self._uncommitted.add(task_id)
+
+    async def _execute(self, ctx, definition, graph, inputs, workspace):
+        async def run_node(spec, bound, parents):
+            node = RunContext(ctx.task_id, uuid4().hex, spec.node_key)
+            await self.lifecycle.start_node(node, parents)
+            try:
+                state = await invoke_agent(spec, spec.input_adapter(bound), node, self.journal, self.policies, workspace)
+                output = spec.output_adapter(state)
+                if not isinstance(output, dict):
+                    raise ValueError('node output must be a JSON object')
+                encode_json(output)
+            except StoreUnavailable:
+                raise
+            except Exception as exc:
+                await self.lifecycle.end_node(node, 'failed')
+                raise NodeFailure(node) from exc
+            await self.lifecycle.end_node(node, 'succeeded', output)
+            return output
+
+        await self.lifecycle.start_task(ctx)
+        try:
+            state = await graph.ainvoke({'inputs': inputs}, context=GraphContext(run_node))
+            result = definition.final_output(state['outputs'])
+            encode_json(result)
+        except StoreUnavailable:
+            raise
+        except NodeFailure as exc:
+            await self.lifecycle.end_task(ctx, 'failed', failure={'code': 'NODE_FAILED',
+                                          'node_run_id': exc.context.node_run_id, 'node_key': exc.context.node_key})
+        except Exception:
+            await self.lifecycle.end_task(ctx, 'failed', failure={'code': 'WORKFLOW_FAILED'})
+        else:
+            await self.lifecycle.end_task(ctx, 'succeeded', result=result)
+
+    async def wait(self, task_id: str) -> TaskRecord:
+        job = self._pending.get(task_id)
+        if job is not None:
+            await asyncio.shield(job)
+        if task_id in self._uncommitted:
+            raise StoreUnavailable()
+        return await self.get(task_id)
+
+    async def close(self):
+        self._closed = True
+        await asyncio.gather(*self._admissions, return_exceptions=True)
+        await asyncio.gather(*self._pending.values(), return_exceptions=True)
+
+
+@asynccontextmanager
+async def open_runtime(
+    definitions: Iterable[WorkflowDefinition], data_dir: Path | str, limits=None, policies: RuntimePolicies | None = None,
+) -> AsyncIterator[WorkflowRuntime]:
+    if limits is not None:
+        raise ValueError('resource limits are not supported by the single-node runtime')
+    async with open_host_store(Path(data_dir)) as (store, epoch):
+        runtime = WorkflowRuntime(definitions, data_dir, store, epoch, policies or RuntimePolicies())
+        try:
+            yield runtime
+        finally:
+            await runtime.close()
