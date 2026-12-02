@@ -5,27 +5,28 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
 
 from ._loading import construct
-from .agent import LangChainAgent
+from .builder import LangChainBuilder
 from .configuration import load_definition
 from .contracts import Agent, AgentCapabilities, AgentConfigurationError, AgentDefinition
 from .skill import load_skill
 from .tool import ToolImplementation, load_tool
 
 
+DEFERRED_MIDDLEWARE_REF = "middleware.deferred_middleware:DeferredMiddleware"
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 
 
 class AgentFactory:
     """从命名目录组装可调用 Agent，对外隐藏底层框架实现。"""
 
-    def __init__(self, *, config_dir: Path | None = None):
+    def __init__(self, *, config_dir: Path | None = None, builder: LangChainBuilder | None = None):
         """初始化工厂；未指定时使用项目内置的默认配置目录。"""
         self._config_dir = Path(config_dir or DEFAULT_CONFIG_DIR).resolve()
+        self._builder = builder if builder is not None else LangChainBuilder()
 
     def list_agents(self) -> tuple[str, ...]:
         """列出当前配置目录下已注册的 Agent 名称。"""
@@ -40,10 +41,12 @@ class AgentFactory:
         return tuple(sorted(names))
 
     def describe(self, agent_name: str) -> AgentCapabilities:
-        """在不实例化模型和图的情况下，静态分析 Agent 的能力边界。"""
+        """返回配置声明的能力，不导入组件或核验实际工具。"""
         definition = load_definition(self._config_dir, agent_name)
         deferred: list[str] = []
         for spec in definition.middleware:
+            if spec["ref"] != DEFERRED_MIDDLEWARE_REF:
+                continue
             names = spec.get("deferred_names")
             if isinstance(names, list):
                 deferred.extend(str(item) for item in names)
@@ -69,9 +72,10 @@ class AgentFactory:
         *,
         model_name: Any = None,
         config_dir: Path | None = None,
+        builder: LangChainBuilder | None = None,
     ) -> Agent:
         """读取 config/agents/<name>/config.toml 和 SOUL.md 并组装 Agent。"""
-        return cls(config_dir=config_dir).create(agent_name, model_name=model_name)
+        return cls(config_dir=config_dir, builder=builder).create(agent_name, model_name=model_name)
 
     def _assemble(self, definition: AgentDefinition, model: Any) -> Agent:
         with _assembly_stage(definition.name, "model configuration"):
@@ -96,15 +100,16 @@ class AgentFactory:
             middlewares = [construct(spec, AgentMiddleware) for spec in definition.middleware]
 
         with _assembly_stage(definition.name, "create_agent assembly"):
-            _check_tool_names(tools, middlewares)
-            graph = create_agent(
-                model=model,
-                system_prompt=prompt,
-                tools=tools,
-                middleware=middlewares,
-                name=definition.name,
+            names = _check_tool_names(tools, middlewares)
+            for spec, middleware in zip(definition.middleware, middlewares, strict=True):
+                if spec["ref"] == DEFERRED_MIDDLEWARE_REF:
+                    missing = middleware.deferred_names - names
+                    if missing:
+                        raise ValueError(f"Unknown deferred tools: {sorted(missing)}")
+            return self._builder.build(
+                name=definition.name, model=model, prompt=prompt, tools=tools,
+                middleware=middlewares, metadata=definition.metadata,
             )
-        return LangChainAgent(graph, name=definition.name)
 
 
 @contextmanager
@@ -119,16 +124,17 @@ def _assembly_stage(agent_name: str, stage: str) -> Iterator[None]:
 def _check_tool_names(
     tools: Sequence[ToolImplementation],
     middlewares: Sequence[AgentMiddleware],
-) -> None:
+) -> set[str]:
     all_tools = list(tools)
     for middleware in middlewares:
         all_tools.extend(getattr(middleware, "tools", ()))
 
-    seen = set()
+    seen: set[str] = set()
     for tool in all_tools:
-        name = tool.get("name") if isinstance(tool, dict) else tool.name
+        name = tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", getattr(tool, "__name__", None))
         if name is None:
             continue
         if name in seen:
             raise ValueError(f"Duplicate tool name {name!r} across tools and middleware")
         seen.add(name)
+    return seen

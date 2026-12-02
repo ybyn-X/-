@@ -17,8 +17,11 @@ def load_tool(name: str, spec: str | Mapping[str, Any]) -> ToolImplementation:
     else:
         options = dict(spec)
         ref = options.pop("ref")
+        kind = options.pop("kind", None)
+        if kind not in (None, "factory"):
+            raise ValueError(f"tools.{name}.kind must be 'factory'")
         target = load_symbol(ref)
-        if options:
+        if kind == "factory" or options:
             if not callable(target) or isinstance(target, BaseTool):
                 raise TypeError(f"tools.{name} with parameters must reference a callable factory")
             implementation = target(**options)

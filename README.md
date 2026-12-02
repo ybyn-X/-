@@ -62,6 +62,22 @@ Agent 名称取自目录名。同目录的 `SOUL.md` 提供系统提示词。`[m
 
 新增 Agent 时，在 `config/agents/` 下新建目录，写入这两个文件，再调用 `AgentFactory.create_by_name("目录名")`。
 
+## 扩展配置
+
+工具工厂可以显式声明，即使不传构造参数也会调用。已有的工具字符串和带参工具表仍可使用：
+
+```toml
+[tools.shipping_fee]
+ref = "my_package.tools:make_shipping_fee"
+kind = "factory"
+```
+
+`AgentFactory.describe(name)` 只读取声明，不导入组件。实际工具重名或 `DeferredMiddleware` 引用了不存在的工具，会在创建 Agent 时报告。
+
+配置根目录下的 `defaults.toml` 可通过 `[[middleware]]` 提供全局中间件。给默认项设置 `id` 后，Agent 可以用相同 `id` 和新的 `ref` 原位替换，或用 `id` 加 `disabled = true` 禁用。未覆盖的默认项继续生效，Agent 新增项排在最后。`id` 和 `disabled` 不会传给构造器。
+
+两级配置的 `[metadata]` 会进入运行元数据：Agent 配置覆盖全局默认值，调用方的 `config["metadata"]` 再覆盖同名键。
+
 ## 组装路径
 
 ```mermaid
@@ -102,13 +118,29 @@ print(result["messages"][-1].content)
 
 用 `config_dir` 指定另一个包含 `agents/` 的配置根目录。离线测试可通过 `model_name` 传入聊天模型实例。
 
+### 会话续接
+
+默认不保存会话。需要会话续接时，在应用启动层注入 checkpointer（也可以通过 `LangChainBuilder(store=...)` 注入运行时 store）：
+
+```python
+from agent_factory import AgentFactory, LangChainBuilder
+from langgraph.checkpoint.memory import InMemorySaver
+
+agent = AgentFactory(builder=LangChainBuilder(checkpointer=InMemorySaver())).create("shipping")
+config = {"configurable": {"thread_id": "order-42"}}
+agent.invoke({"messages": [("user", "商品小计 120 元")]}, config=config)
+agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
+```
+
+同一 `thread_id` 续接会话，不同 ID 使用独立状态。若多个 Agent 共用同一个 checkpointer，由调用方分配互不冲突的 ID。`InMemorySaver` 只保留进程内状态，跨进程恢复要注入持久化实现。
+
 ## 当前边界与验证
 
 - 文件工具只接受指定 workspace_root 下的相对路径；拒绝父目录跳转、链接、junction 和 ADS。workspace_root 由调用方注入，模型不能指定。
 - 文本限 1,000,000 字节；目录最多返回 200 项。写入默认不覆盖，精确替换必须唯一匹配，目录不自动创建。
 - 本地文件工具不等于隔离沙箱；不提供恶意进程并发换路径防护或跨进程编辑冲突控制。
 - SOUL.md 在 MVP 中直接作为系统提示词；尚未引入 DeerFlow 的基础提示词与 SOUL 分层模板。
-- 当前不引入数据库、多用户、插件发现、工具分组、子 Agent、联网、命令执行与持久化。新调用不自动恢复上次状态。
+- 当前不内置数据库、多用户、插件发现、工具分组或子 Agent。未注入 checkpointer 时，新调用不自动恢复上次状态。
 
 运行 `python -m pytest -q`。测试验证多 Agent 加载、缺失配置诊断、规划→发现→写入→替换→回读，以及越界、覆盖保护和错误恢复。
 
