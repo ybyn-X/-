@@ -5,3 +5,7 @@ __pycache__/
 
 /sessions.sqlite*
 /chat-logs/
+
+# Machine-local execution checkpoints for /graph.
+/.graph_state
+/graph.html
