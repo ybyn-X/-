@@ -13,7 +13,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.types import Command
-from pydantic import AfterValidator, Field
+from pydantic import AfterValidator, Field, ValidationError
 from pydantic_core import PydanticCustomError
 
 from examples.single_node_workflow import echo_definition
@@ -82,6 +82,7 @@ async def require_number(quantity: int, api_key: int = 0,
 
 
 require_number.handle_validation_error = lambda error: 'supply a number'
+render_validation = require_number.model_copy(update={'handle_validation_error': str})
 
 
 class DeliveryMiddleware(AgentMiddleware):
@@ -114,7 +115,7 @@ class RecordingModel(BaseChatModel):
         self.requests.append(list(messages))
         label = next(m.content for m in messages if isinstance(m, HumanMessage))
         turn = len(self.requests)
-        if not any(isinstance(m, ToolMessage) for m in messages) or turn == 2 and label in ('alpha', 'beta'):
+        if not any(isinstance(m, ToolMessage) for m in messages) or turn == 2 and label in ('alpha', 'beta', 'rendered-validation'):
             name = 'broken' if label in ('recover', 'fatal', 'authorization') else 'rows'
             if label == 'converted':
                 name = 'converted'
@@ -123,8 +124,9 @@ class RecordingModel(BaseChatModel):
             call = {'name': name, 'id': f'call-{turn}', 'args': {'label': label}}
             if label == 'validation':
                 call = {'name': 'require_number', 'id': 'call-1', 'args': {'quantity': f'api_key={CREDENTIAL}'}}
-            if label == 'private-validation':
-                call = {'name': 'require_number', 'id': 'call-1',
+            if turn == 1 and label in ('private-validation', 'rendered-validation'):
+                name = 'require_number' if label == 'private-validation' else 'render_validation'
+                call = {'name': name, 'id': 'call-1',
                         'args': {'quantity': 1, 'api_key': PRIVATE_INPUT, 'counts': {PRIVATE_KEY: 0}}}
             if label == 'todo':
                 call = {'name': 'write_todos', 'id': f'plan-{OPAQUE}',
@@ -157,7 +159,7 @@ def configure_agent(tmp_path):
     (directory / 'config.toml').write_text(
         f'[model]\nref="{__name__}:RecordingModel"\n[tools]\nrows="{__name__}:rows"\n'
         f'update_state="{__name__}:update_state"\nbroken="{__name__}:broken"\nconverted="{__name__}:converted"\n'
-        f'require_number="{__name__}:require_number"\n'
+        f'require_number="{__name__}:require_number"\nrender_validation="{__name__}:render_validation"\n'
         f'[[middleware]]\nref="{__name__}:DeliveryMiddleware"\n'
         '[[middleware]]\nref="middleware.tool_errors:ToolErrorMiddleware"\n'
         '[[middleware]]\nref="langchain.agents.middleware:TodoListMiddleware"\n', encoding='utf-8')
@@ -317,6 +319,48 @@ def test_native_validation_error_persists_only_safe_structure(tmp_path):
     assert not leaked, 'validation evidence disclosed an input, dynamic key or custom code'
     assert original.payload == {'tool_name': 'require_number', 'error_type': 'ValidationError',
                                 'detail': '[REDACTED]', 'validation_codes': ['int_parsing', 'validation_error']}
+
+
+def test_rendered_validation_feedback_is_private_on_every_delivery(tmp_path):
+    rendered, control = asyncio.run(run_cases(tmp_path, ['rendered-validation', 'private-validation'],
+                                              sensitive_values=()))
+    record, program, model, requests = rendered
+    node = record.nodes[0].node_run_id
+    assert record.status == 'succeeded' and len(requests) == 3
+    error, = [e for e in program if e.kind == 'tool.error']
+    assert (error.node_run_id, error.call_ref, error.round_id) == (node, 'call-1', 1)
+    assert error.payload['validation_codes'] == ['int_parsing', 'validation_error']
+    markers = (PRIVATE_INPUT, PRIVATE_KEY, PRIVATE_CODE)
+    program_error_safe = not any(marker in repr(error) for marker in markers)
+    assert program_error_safe
+
+    # Compare to the configured str(exc) followed by the test middleware's actual crop.
+    with pytest.raises(ValidationError) as invalid:
+        require_number.args_schema.model_validate({'quantity': 1, 'api_key': PRIVATE_INPUT, 'counts': {PRIVATE_KEY: 0}})
+    clipped = '\n'.join(str(invalid.value).splitlines()[:3])
+    actual = [(i, msg) for i, batch in enumerate(requests, 1) for msg in batch
+              if isinstance(msg, ToolMessage) and msg.tool_call_id == 'call-1']
+    assert [i for i, _ in actual] == [2, 3]
+    unchanged_client_input = all(msg.content == clipped and PRIVATE_INPUT in msg.content for _, msg in actual)
+    assert unchanged_client_input
+
+    for view in (program, model):
+        feedback = [e for e in view if e.kind == 'model.feedback']
+        assert [(e.node_run_id, e.call_ref, e.round_id) for e in feedback] == [
+            (node, 'call-1', 2), (node, 'call-1', 3), (node, 'call-2', 3)]
+        # Report booleans/counts only on failure; never print the stored diagnostic.
+        control_visible = feedback[-1].payload['text'] == 'from command'
+        assert control_visible
+    other_record, _, other_view, _ = control
+    assert other_record.nodes[0].node_run_id != node
+    other_feedback, = [e for e in other_view if e.kind == 'model.feedback']
+    other_visible = other_feedback.call_ref == 'call-1' and other_feedback.payload['text'] == 'supply a number'
+    assert other_visible
+    disclosures = [any(marker in repr(view) for marker in markers) for view in (program, model)]
+    assert disclosures == [False, False]
+    projected = [e.payload == {'phase': 'input', 'text': '[REDACTED]'} for e in model
+                 if e.kind == 'model.feedback' and e.call_ref == 'call-1']
+    assert projected == [True, True]
 
 
 def test_cache_replay_correlates_tool_without_claiming_client_delivery(tmp_path):

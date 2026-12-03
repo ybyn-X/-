@@ -1,7 +1,7 @@
 """Node-local evidence. A tool result is not evidence of a subsequent model request."""
 from collections.abc import Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import re
 from typing import get_args
@@ -117,9 +117,26 @@ class PendingRequest:
     feedback: list[Event]
 
 
+def _mentions_validation_data(text: str, value, depth: int = 0) -> bool:
+    """Check guidance against untrusted validation values without serializing them."""
+    if depth > 32:
+        return True  # Unknown/recursive data can't establish public guidance.
+    if isinstance(value, str):
+        return bool(value and (value in text or text in value))
+    if value is None or type(value) in (bool, int, float):
+        return str(value) in text
+    if isinstance(value, dict):
+        return any(_mentions_validation_data(text, k, depth + 1) or _mentions_validation_data(text, v, depth + 1)
+                   for k, v in value.items())
+    if isinstance(value, (tuple, list)):
+        return any(_mentions_validation_data(text, item, depth + 1) for item in value)
+    return True
+
+
 @dataclass
 class ToolConversion:
     call_ref: str
+    args: dict = field(repr=False)
     original: dict | None = None
 
 
@@ -133,9 +150,16 @@ class HandledToolErrors(AgentMiddleware):
 
     def _observe(self, policy, convert):
         def before_conversion(error):
-            if (conversion := self.current.get()) is not None:
-                conversion.original = self.evidence.error_payload(error)
-            return convert(error, flag=policy)
+            conversion = self.current.get()
+            if conversion is None:
+                return convert(error, flag=policy)
+            conversion.original = self.evidence.error_payload(error)
+            if not isinstance(error, (ValidationError, ValidationErrorV1)):
+                return convert(error, flag=policy)
+            self.evidence.restrict_validation_feedback(conversion.call_ref)
+            guidance = convert(error, flag=policy)
+            self.evidence.check_validation_guidance(conversion, error, guidance)
+            return guidance
         return before_conversion
 
     def register(self, tool):
@@ -154,7 +178,7 @@ class HandledToolErrors(AgentMiddleware):
         if tool is None:
             return await handler(request)
         call = request.tool_call
-        conversion = ToolConversion(call['id'])
+        conversion = ToolConversion(call['id'], call['args'])
         token = self.current.set(conversion)
         try:
             return await handler(request.override(tool=tool))
@@ -177,6 +201,33 @@ class NodeEvidence(AsyncCallbackHandler):
         self._round = 0
         self._requests: dict[UUID, PendingRequest] = {}
         self._call_rounds: dict[str, int] = {}
+        self._validation_guidance: dict[str, str | None] = {}
+
+    def restrict_validation_feedback(self, ref: str):
+        self._validation_guidance[ref] = None
+
+    def check_validation_guidance(self, conversion: ToolConversion, error, guidance):
+        try:
+            if type(guidance) is not str or _mentions_validation_data(guidance, conversion.args):
+                return
+            issues = error.errors(include_url=False) if isinstance(error, ValidationError) else error.errors()
+            if any(_mentions_validation_data(guidance, value) for issue in issues for value in issue.values()):
+                return
+            self._validation_guidance[conversion.call_ref] = self.redactor.text(guidance)
+        except Exception:
+            # A custom validator's context need not be inspectable. Leave the call
+            # restricted, without interfering with conversion or logging that context.
+            return
+
+    def _feedback_text(self, ref: str, text: str) -> str:
+        projected = self.redactor.text(text)
+        if text and ref in self._validation_guidance:
+            # A converter or later middleware may expose private inputs in any format.
+            # Only permit the vetted guidance (or a crop of it), on *every* delivery.
+            guidance = self._validation_guidance[ref]
+            if guidance is None or projected not in guidance:
+                return '[REDACTED]'
+        return projected
 
     async def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         admission = self.boundary.admission.get()
@@ -189,7 +240,7 @@ class NodeEvidence(AsyncCallbackHandler):
                 if isinstance(message, ToolMessage):
                     for text in _text_parts(message):
                         request.feedback.append(Event(
-                            'model.feedback', {'phase': 'input', 'text': self.redactor.text(text)},
+                            'model.feedback', {'phase': 'input', 'text': self._feedback_text(message.tool_call_id, text)},
                             source='middleware', layer='model', program=True, model=True,
                             round_id=request.round_id, call_ref=self.redactor.call_ref(message.tool_call_id)))
 
@@ -264,6 +315,8 @@ class NodeEvidence(AsyncCallbackHandler):
 
     async def on_tool_error(self, error, *, run_id, **kwargs):
         if run_id in self._tools:
+            if isinstance(error, (ValidationError, ValidationErrorV1)):
+                self.restrict_validation_feedback(self._tools[run_id][1])
             await self._tool_event(run_id, 'tool.error', self.error_payload(error))
 
     async def on_tool_end(self, output, *, run_id, **kwargs):
