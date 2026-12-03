@@ -6,7 +6,7 @@ from typing import Annotated
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.tools import InjectedToolCallId, tool
+from langchain_core.tools import InjectedToolCallId, ToolException, tool
 from langchain_core.caches import InMemoryCache
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -34,6 +34,8 @@ def update_state(tool_call_id: Annotated[str, InjectedToolCallId], label: str = 
     content = 'from command'
     if label == 'blocks':
         content = [{'type': 'text-plain', 'text': 'inline command text'},
+                   {'type': 'file', 'source_type': 'text', 'url': 'legacy inline result'},
+                   {'type': 'file', 'source_type': 'url', 'url': 'https://example.invalid/private-field'},
                    {'type': 'text-plain', 'url': 'https://example.invalid/private-field'},
                    {'type': 'text-plain', 'file_id': 'private-field'},
                    {'type': 'text-plain', 'base64': 'private-field'}]
@@ -49,6 +51,24 @@ def broken(label: str) -> str:
     if label == 'fatal':
         raise RuntimeError(f'fatal api_key={CREDENTIAL}')
     raise ValueError(f'recoverable api_key={CREDENTIAL}')
+
+
+@tool
+def converted(label: str) -> str:
+    """Convert a private operational failure into generic recovery guidance."""
+    raise ToolException(f'original {label}: api_key={CREDENTIAL}')
+
+
+converted.handle_tool_error = 'try again'
+
+
+@tool
+async def require_number(quantity: int) -> str:
+    """Require a validated numeric quantity."""
+    return str(quantity)
+
+
+require_number.handle_validation_error = lambda error: 'supply a number'
 
 
 class DeliveryMiddleware(AgentMiddleware):
@@ -83,9 +103,13 @@ class RecordingModel(BaseChatModel):
         turn = len(self.requests)
         if not any(isinstance(m, ToolMessage) for m in messages) or turn == 2 and label in ('alpha', 'beta'):
             name = 'broken' if label in ('recover', 'fatal', 'authorization') else 'rows'
+            if label == 'converted':
+                name = 'converted'
             if label in ('command', 'short', 'atomic', 'blocks') or turn == 2:
                 name = 'update_state'
             call = {'name': name, 'id': f'call-{turn}', 'args': {'label': label}}
+            if label == 'validation':
+                call = {'name': 'require_number', 'id': 'call-1', 'args': {'quantity': f'api_key={CREDENTIAL}'}}
             if label == 'todo':
                 call = {'name': 'write_todos', 'id': f'plan-{OPAQUE}',
                         'args': {'todos': [{'content': f'collect {OPAQUE}', 'status': 'in_progress'}]}}
@@ -114,7 +138,8 @@ def configure_agent(tmp_path):
     (directory / 'SOUL.md').write_text('Use tools.', encoding='utf-8')
     (directory / 'config.toml').write_text(
         f'[model]\nref="{__name__}:RecordingModel"\n[tools]\nrows="{__name__}:rows"\n'
-        f'update_state="{__name__}:update_state"\nbroken="{__name__}:broken"\n'
+        f'update_state="{__name__}:update_state"\nbroken="{__name__}:broken"\nconverted="{__name__}:converted"\n'
+        f'require_number="{__name__}:require_number"\n'
         f'[[middleware]]\nref="{__name__}:DeliveryMiddleware"\n'
         '[[middleware]]\nref="middleware.tool_errors:ToolErrorMiddleware"\n'
         '[[middleware]]\nref="langchain.agents.middleware:TodoListMiddleware"\n', encoding='utf-8')
@@ -223,7 +248,9 @@ def test_authorization_unknown_scheme_in_error_and_delivered_feedback(tmp_path):
     error, = [e for e in program if e.kind == 'tool.error']
     assert error.payload['detail'] == 'Authorization: [REDACTED]'
     feedback, = [e for e in model if e.kind == 'model.feedback']
-    assert feedback in program and 'Authorization: [REDACTED]' in feedback.payload['text']
+    delivered = requests[1][-1].content
+    assert delivered.splitlines()[-1] == 'Correct the input or choose another approach.'
+    assert feedback in program and feedback.payload['text'] == delivered.replace(f'Token {CREDENTIAL}', '[REDACTED]')
 
 
 def test_inline_plaintext_command_blocks_only(tmp_path):
@@ -231,9 +258,32 @@ def test_inline_plaintext_command_blocks_only(tmp_path):
     assert record.status == 'succeeded'
     blocks = requests[1][-1].content
     assert blocks[0] == {'type': 'text-plain', 'text': 'inline command text'}
-    event, = [e for e in model if e.kind == 'model.feedback']
-    assert (event.round_id, event.payload['text']) == (2, blocks[0]['text'])
+    assert blocks[1]['type'] == 'text-plain' and blocks[1]['text'] == 'legacy inline result'
+    events = [e for e in model if e.kind == 'model.feedback']
+    assert [(event.round_id, event.payload['text']) for event in events] == [(2, block['text']) for block in blocks[:2]]
     assert 'private-field' not in repr((program, model))
+
+
+def test_builtin_tool_error_conversion_keeps_original_program_only(tmp_path):
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, ['converted']))
+    assert record.status == 'succeeded'
+    original, = [e for e in program if e.kind == 'tool.error']
+    delivered, = [e for e in model if e.kind == 'model.feedback']
+    assert original.payload == {'tool_name': 'converted', 'error_type': 'ToolException',
+                                'detail': 'original converted: api_key=[REDACTED]'}
+    assert original.call_ref == delivered.call_ref == 'call-1' and (original.round_id, delivered.round_id) == (1, 2)
+    assert original not in model and original.payload['detail'] not in repr(model)
+    assert requests[1][-1].status == 'error' and requests[1][-1].content == delivered.payload['text'] == 'try again'
+
+
+def test_native_validation_handler_receives_exception_and_keeps_its_feedback(tmp_path):
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, ['validation']))
+    assert record.status == 'succeeded'
+    original, = [e for e in program if e.kind == 'tool.error']
+    delivered, = [e for e in model if e.kind == 'model.feedback']
+    assert original.payload['error_type'] == 'ValidationError' and '[REDACTED]' in original.payload['detail']
+    assert original not in model and original.call_ref == delivered.call_ref == 'call-1'
+    assert requests[1][-1].content == delivered.payload['text'] == 'supply a number'
 
 
 def test_cache_replay_does_not_claim_client_delivery(tmp_path):

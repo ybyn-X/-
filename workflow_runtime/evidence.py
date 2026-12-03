@@ -10,6 +10,8 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.rate_limiters import BaseRateLimiter
+from langchain_core.tools import BaseTool
+from langchain_core.tools.base import _handle_tool_error, _handle_validation_error
 from langgraph.types import Command
 
 from .journal import Event, Journal, RunContext
@@ -39,6 +41,11 @@ def _text_parts(message: BaseMessage) -> Iterator[str]:
                 yield block
             elif block.get('type') in ('text', 'text-plain') and isinstance(block.get('text'), str):
                 yield block['text']
+            elif (isinstance(message, ToolMessage) and block.get('type') == 'file'
+                  and block.get('source_type') == 'text' and isinstance(block.get('url'), str)):
+                # LangChain v0 stores *inline text* in this field; generation normalizes it
+                # to text-plain.text. Never resolve references or decode attachments.
+                yield block['url']
 
 
 @dataclass(frozen=True, repr=False)
@@ -105,6 +112,53 @@ class PendingRequest:
     feedback: list[Event]
 
 
+@dataclass
+class ToolConversion:
+    call_ref: str
+    original: dict | None = None
+
+
+class HandledToolErrors(AgentMiddleware):
+    """BaseTool converts some exceptions without firing on_tool_error."""
+
+    def __init__(self, evidence: 'NodeEvidence'):
+        self.evidence = evidence
+        self.current: ContextVar[ToolConversion | None] = ContextVar('tool_conversion', default=None)
+        self.instrumented: dict[int, BaseTool] = {}
+
+    def _observe(self, policy, convert):
+        def before_conversion(error):
+            if (conversion := self.current.get()) is not None:
+                conversion.original = self.evidence.error_payload(error)
+            return convert(error, flag=policy)
+        return before_conversion
+
+    def register(self, tool):
+        if not isinstance(tool, BaseTool):
+            return
+        updates = {}
+        if tool.handle_tool_error:
+            updates['handle_tool_error'] = self._observe(tool.handle_tool_error, _handle_tool_error)
+        if tool.handle_validation_error:
+            updates['handle_validation_error'] = self._observe(tool.handle_validation_error, _handle_validation_error)
+        if updates:
+            self.instrumented[id(tool)] = tool.model_copy(update=updates)
+
+    async def awrap_tool_call(self, request, handler):
+        tool = self.instrumented.get(id(request.tool))
+        if tool is None:
+            return await handler(request)
+        call = request.tool_call
+        conversion = ToolConversion(call['id'])
+        token = self.current.set(conversion)
+        try:
+            return await handler(request.override(tool=tool))
+        finally:
+            self.current.reset(token)
+            if conversion.original is not None:
+                await self.evidence.emit_tool_event(call['name'], call['id'], 'tool.error', conversion.original)
+
+
 class NodeEvidence(AsyncCallbackHandler):
     raise_error = True  # Never confirm a run on the strength of an uncommitted observation.
 
@@ -113,6 +167,7 @@ class NodeEvidence(AsyncCallbackHandler):
         self.journal = journal
         self.redactor = redactor
         self.boundary = ModelEvidenceBoundary()
+        self.handled_errors = HandledToolErrors(self)
         self._tools: dict[UUID, tuple[str, str]] = {}
         self._round = 0
         self._requests: dict[UUID, PendingRequest] = {}
@@ -177,21 +232,28 @@ class NodeEvidence(AsyncCallbackHandler):
         if tool_call_id is not None and (metadata or {}).get('langgraph_node') == 'tools':
             self._tools[run_id] = serialized['name'], tool_call_id
 
+    def error_payload(self, error: BaseException) -> dict:
+        return {'error_type': self.redactor.text(type(error).__name__), 'detail': self.redactor.text(str(error))[:512]}
+
+    async def emit_tool_event(self, name: str, ref: str, kind: str, payload: dict):
+        await self.journal.emit(self.context, Event(
+            kind, {**payload, 'tool_name': self.redactor.text(name)}, source='program', layer='tool',
+            round_id=self._call_rounds.get(ref), call_ref=self.redactor.call_ref(ref)))
+
     async def _tool_event(self, run_id: UUID, kind: str, payload: dict):
         if tool := self._tools.pop(run_id, None):
-            name, ref = tool
-            payload['tool_name'] = self.redactor.text(name)
-            await self.journal.emit(self.context, Event(
-                kind, payload, source='program', layer='tool', round_id=self._call_rounds.get(ref),
-                call_ref=self.redactor.call_ref(ref)))
+            await self.emit_tool_event(*tool, kind, payload)
 
     async def on_tool_error(self, error, *, run_id, **kwargs):
         if run_id in self._tools:
-            await self._tool_event(run_id, 'tool.error', {
-                'error_type': self.redactor.text(type(error).__name__), 'detail': self.redactor.text(str(error))[:512]})
+            await self._tool_event(run_id, 'tool.error', self.error_payload(error))
 
     async def on_tool_end(self, output, *, run_id, **kwargs):
         if run_id not in self._tools:
+            return
+        conversion = self.handled_errors.current.get()
+        if conversion and conversion.original is not None and conversion.call_ref == self._tools[run_id][1]:
+            del self._tools[run_id]  # The converter already observed the original failure.
             return
         if isinstance(output, ToolMessage) and isinstance(output.content, str):
             payload = {'result_type': 'text', 'line_count': len(output.content.splitlines())}

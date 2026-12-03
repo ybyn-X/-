@@ -4,16 +4,25 @@ from pathlib import Path
 
 from agent_factory import LangChainBuilder
 
-from .evidence import EvidenceRedactor, ModelEvidenceBoundary, NodeEvidence
+from .evidence import EvidenceRedactor, NodeEvidence
 from .journal import Journal, RunContext
 
 
 @dataclass(frozen=True, kw_only=True)
 class EvidenceBuilder(LangChainBuilder):
-    model_boundary: ModelEvidenceBoundary
+    evidence: NodeEvidence
 
-    def build(self, *, middleware, **components):
-        return super().build(middleware=[*middleware, self.model_boundary], **components)
+    def build(self, *, tools, middleware, **components):
+        errors = self.evidence.handled_errors
+        for tool in tools:
+            errors.register(tool)
+        for layer in middleware:
+            for tool in getattr(layer, 'tools', ()):
+                errors.register(tool)
+        layers = [*middleware, self.evidence.boundary]
+        if errors.instrumented:
+            layers.append(errors)
+        return super().build(tools=tools, middleware=layers, **components)
 
 
 def model_hooks(context: RunContext, journal: Journal, workspace: Path | None,
@@ -23,4 +32,4 @@ def model_hooks(context: RunContext, journal: Journal, workspace: Path | None,
                            'node_key': context.node_key}, 'callbacks': [evidence]}
     if workspace is not None:
         config['configurable'] = {'workspace_root': str(workspace)}
-    return EvidenceBuilder(model_boundary=evidence.boundary), config
+    return EvidenceBuilder(evidence=evidence), config

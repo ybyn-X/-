@@ -11,7 +11,7 @@ class ToolErrorMiddleware(AgentMiddleware):
     @staticmethod
     def _error(request, exc):
         return ToolMessage(
-            content=f"{type(exc).__name__}: {exc}. Correct the input or choose another approach.",
+            content=f"{type(exc).__name__}: {exc}\nCorrect the input or choose another approach.",
             name=request.tool_call["name"],
             tool_call_id=request.tool_call["id"],
             status="error",
