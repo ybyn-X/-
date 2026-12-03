@@ -175,6 +175,12 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 
 运行 `python -m examples.io_overload`，在不使用 API 密钥的情况下分别观察异步模型和阻塞读工具的 A 执行、B 等待、C 原任务繁忙；释放 A 后 B 才进入。
 
+### 工具错误与节点失败
+
+运行 `python -m examples.contain_node_failures`。先看单节点 Agent 如何在真实的 `write` 工具拒绝无效路径后，收到错误、改用工作区内的路径并成功；原始错误仍可从 `program` 视图查到。随后，同主题的 T1 在完成一次有效写入后遇到未处理异常。T1 的汇合节点没有启动，之前的文件没有回滚或重写。另一个会话 T2 在 T1 的阻塞模型调用返回前已独立汇合成功。
+
+用 `(await reader.get(task_id)).status` 查看终态，不要按最后一条日志判断成功。普通节点异常的 `failure` 和对应的 `task.failed` 程序事件给出 `node_run_id`、`stage`（`input`、`agent` 或 `output`）及公开的异常类别 `reason`；不保存原始异常文本。迟到的 `work.finished` 只说明该工作已结束，不会改变 T1 的失败终态。
+
 ### 可选终点评估
 
 主题可在 `WorkflowDefinition(evaluator=...)` 注册 `async def evaluate(record: TaskRecord) -> str`。插件收到已提交的执行终态快照，可读取 `record.result`、`record.failure` 和 `record.nodes` 中已有的声明产物。返回值是一条可公开的文本回执；写入 `evaluation_receipt` 前会按凭据标签和 `RuntimePolicies.sensitive_values` 脱敏。独立的 JSON 和夹在文字中的 JSON 使用同一规则：凭据字段的整个值被遮盖，邻近的公开字段仍可读。遇到凭据标签但无法确定值的结束位置时，从该值起遮盖不明确的后文。

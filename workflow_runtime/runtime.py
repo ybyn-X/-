@@ -97,8 +97,12 @@ class WorkflowRuntime(WorkflowReader):
         async def execute_node(node, spec, prepare_input, parents, is_join):
             await self.lifecycle.start_node(node, parents, is_join)
             try:
-                state = await invoke_agent(agents[spec.node_key], prepare_input(), node,
+                stage = 'input'
+                agent_input = prepare_input()
+                stage = 'agent'
+                state = await invoke_agent(agents[spec.node_key], agent_input, node,
                                            self.journal, self.policies, workspace, self.io)
+                stage = 'output'
                 output = declared_output(spec, state)
                 encode_json(output)
             except StoreUnavailable:
@@ -110,7 +114,11 @@ class WorkflowRuntime(WorkflowReader):
                 if isinstance(exc, BindingError):
                     raise NodeFailure(node, 'BINDING_ERROR', input_name=exc.binding.name,
                                       source_node=exc.binding.source_node, field=exc.binding.field) from exc
-                raise NodeFailure(node) from exc
+                # Plugin exception messages, arguments and even class names can contain inputs.
+                reason = next((kind.__name__ for kind in (TimeoutError, OSError, ValueError, TypeError,
+                                                          LookupError, RuntimeError) if isinstance(exc, kind)),
+                              'UnhandledException')
+                raise NodeFailure(node, stage=stage, reason=reason) from exc
             await self.lifecycle.end_node(node, 'succeeded', output)
             return node.node_run_id, output
 
