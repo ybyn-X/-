@@ -1,6 +1,6 @@
 """对外运行接口的 LangGraph 实现。"""
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
 from langgraph.graph.state import CompiledStateGraph
@@ -9,10 +9,14 @@ from .contracts import AgentConfig
 
 
 class LangChainAgent:
-    def __init__(self, graph: CompiledStateGraph, *, name: str = ""):
+    def __init__(
+        self, graph: CompiledStateGraph, *, name: str = "",
+        metadata: Mapping[str, Any] | None = None,
+    ):
         """保存官方工厂编译出的 LangGraph，并对外屏蔽底层类型。"""
         self._graph = graph
         self._name = name or getattr(graph, "name", "") or "agent"
+        self._metadata = dict(metadata or {})
 
     @property
     def name(self) -> str:
@@ -20,7 +24,7 @@ class LangChainAgent:
 
     def _prepare_config(self, config: AgentConfig | None) -> dict[str, Any]:
         merged: dict[str, Any] = dict(config) if config is not None else {}
-        metadata = dict(merged.get("metadata") or {})
+        metadata = {**self._metadata, **(merged.get("metadata") or {})}
         metadata.setdefault("agent_name", self._name)
         merged["metadata"] = metadata
         return merged

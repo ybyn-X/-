@@ -20,7 +20,7 @@ dev = ["pytest>=8,<10"]
 
 [tool.setuptools.packages.find]
 include = [
-    "agent_factory", "agent_factory.*", "config",
+    "agent_factory", "agent_factory.*", "config", "workflow_runtime",
     "tools", "tools.*", "middleware", "middleware.*", "skills", "skills.*",
 ]
 

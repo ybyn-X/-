@@ -42,8 +42,10 @@ def test_discoveries_accumulate_and_empty_search_does_not_reset():
 
 def test_deferred_does_not_implicitly_register_discovery(build_agent):
     model = GeneralModel()
-    agent = build_agent(model, "prompt", {"read_file": "tools.filesystem:read_file"},
-        [{"ref": "middleware.deferred_middleware:DeferredMiddleware", "deferred_names": ["write_file"]}])
+    agent = build_agent(model, "prompt", {
+        "read_file": "tools.filesystem:read_file",
+        "write_file": "tools.filesystem:write_file",
+    }, [{"ref": "middleware.deferred_middleware:DeferredMiddleware", "deferred_names": ["write_file"]}])
     agent.invoke({"messages": [("user", "hello")]})
     assert model.bound_tools == [["read_file"]]
 

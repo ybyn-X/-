@@ -18,8 +18,48 @@ def _tool_spec(name: str, value: Any) -> ToolSpec:
     if isinstance(value, str) and value.strip():
         return value
     if isinstance(value, dict) and isinstance(value.get("ref"), str) and value["ref"].strip():
+        if "kind" in value and value["kind"] != "factory":
+            raise ValueError(f"tools.{name}.kind must be 'factory'")
         return value
     raise ValueError("tools must map names to Python references or tables with a non-empty ref")
+
+
+def _merge_middleware(
+    defaults: tuple[Any, ...], overrides: list[Any],
+) -> tuple[dict[str, Any], ...]:
+    entries: list[dict[str, Any] | None] = []
+    positions: dict[str, int] = {}
+    for source, specs in (("defaults.middleware", defaults), ("middleware", overrides)):
+        seen: set[str] = set()
+        for index, raw in enumerate(specs):
+            label = f"{source}[{index}]"
+            if not isinstance(raw, dict):
+                raise ValueError(f"{label} must be a table")
+            spec = raw.copy()
+            identifier = spec.pop("id", None)
+            if "id" in raw:
+                if not isinstance(identifier, str) or not identifier.strip():
+                    raise ValueError(f"{label}.id must be a non-empty string")
+                if identifier in seen:
+                    raise ValueError(f"Duplicate {source} id {identifier!r}")
+                seen.add(identifier)
+            position = positions.get(identifier) if identifier is not None else None
+            disabled = spec.pop("disabled", False)
+            if not isinstance(disabled, bool):
+                raise ValueError(f"{label}.disabled must be a boolean")
+            if disabled:
+                if source == "defaults.middleware" or position is None or spec:
+                    raise ValueError(f"{label}: disabling requires only the id of a default middleware")
+                entries[position] = None
+                continue
+            component = _component(spec, label)
+            if position is not None:
+                entries[position] = component
+            else:
+                if identifier is not None:
+                    positions[identifier] = len(entries)
+                entries.append(component)
+    return tuple(item for item in entries if item is not None)
 
 
 def _load_defaults(config_dir: Path) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
@@ -37,8 +77,9 @@ def _load_defaults(config_dir: Path) -> tuple[tuple[dict[str, Any], ...], dict[s
         metadata = raw.get("metadata", {})
         if not isinstance(metadata, dict):
             raise ValueError("defaults.metadata must be a table")
+        _merge_middleware(tuple(middleware), [])
         return (
-            tuple(_component(item, f"defaults.middleware[{i}]") for i, item in enumerate(middleware)),
+            tuple(middleware),
             dict(metadata),
         )
     except (OSError, ValueError) as exc:
@@ -77,13 +118,13 @@ def load_definition(config_dir: Path, name: str) -> AgentDefinition:
         if not isinstance(agent_metadata, dict):
             raise ValueError("metadata must be a table")
         merged_metadata = {**default_metadata, **agent_metadata}
-        agent_middleware = tuple(_component(item, f"middleware[{i}]") for i, item in enumerate(middleware))
+        merged_middleware = _merge_middleware(default_middleware, middleware)
         return AgentDefinition(
             name=name,
             model=model,
             prompt_path=directory / "SOUL.md",
             tools=tools,
-            middleware=default_middleware + agent_middleware,
+            middleware=merged_middleware,
             skill_paths=skill_paths,
             metadata=merged_metadata,
         )
