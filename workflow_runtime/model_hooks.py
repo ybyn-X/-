@@ -26,7 +26,8 @@ class EvidenceBuilder(LangChainBuilder):
         if errors.instrumented:
             layers.append(errors)
         if self.io is not None:
-            layers.append(IOMiddleware(self.io, self.evidence.context, self.evidence.redactor.call_ref))
+            layers.append(IOMiddleware(self.io, self.evidence.context, self.evidence.redactor.call_ref,
+                                       self.evidence.boundary.observe))
         return super().build(tools=tools, middleware=layers, **components)
 
 

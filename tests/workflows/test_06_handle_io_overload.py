@@ -7,10 +7,12 @@ import sqlite3
 import threading
 
 import pytest
+from langchain_core.caches import InMemoryCache
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.rate_limiters import BaseRateLimiter
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda, RunnableParallel
 from langchain_core.tools import tool
 
@@ -477,6 +479,98 @@ def test_mixed_client_cancellation_tracks_real_worker(binding, monkeypatch):
         finally:
             release.set()
             await io.close()
+    asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+@pytest.mark.parametrize('case', ['attached', 'detached', 'cached-after-generation', 'cached-in-lambda'])
+@pytest.mark.parametrize('mode', ['async', 'thread'])
+def test_delayed_bound_generation_records_only_real_model_delivery(tmp_path, monkeypatch, case, mode):
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls, inputs, acquisitions = [], [], []
+
+        class ProviderLimiter(BaseRateLimiter):
+            def acquire(self, *, blocking=True):
+                acquisitions.append(('thread', blocking))
+                return True
+
+            async def aacquire(self, *, blocking=True):
+                acquisitions.append(('async', blocking))
+                return True
+
+        class PlanClient(SyncClient):
+            def bind_tools(self, tools, **kwargs):
+                async def prefix(messages):
+                    messages = [*messages, ToolMessage(content='offline rate', tool_call_id='fee')]
+                    inputs.append(messages)
+                    entered.set()
+                    await release.wait()
+                    return messages
+
+                branch = RunnableLambda(prefix) | self
+                if case == 'cached-after-generation':
+                    async def same_input(_):
+                        return inputs[0]
+                    return branch | RunnableLambda(same_input) | self
+                if case == 'cached-in-lambda':
+                    def twice(messages, config: RunnableConfig):
+                        self.invoke(messages, config)
+                        return self.invoke(messages, config)
+
+                    async def atwice(messages, config: RunnableConfig):
+                        await self.ainvoke(messages, config)
+                        return await self.ainvoke(messages, config)
+
+                    return RunnableLambda(prefix) | RunnableLambda(twice if mode == 'thread' else atwice)
+                if case == 'detached':
+                    return RunnableParallel(survivor=branch, denied=self.bind(label='denied'))
+                return branch
+
+            def _generate(self, messages, label='model', **kwargs):
+                calls.append((label, messages[-1].content))
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content='Plan: check rate'))])
+
+        class NativePlanClient(PlanClient):
+            async def _agenerate(self, messages, **kwargs):
+                return self._generate(messages, **kwargs)
+
+        cache = InMemoryCache() if case.startswith('cached') else False
+        limiter = ProviderLimiter()
+        client = (NativePlanClient if mode == 'async' else PlanClient)(cache=cache, rate_limiter=limiter)
+        policies = RuntimePolicies(model_factory=lambda _: client)
+        async with open_runtime([echo_definition()], tmp_path, RuntimeLimits(1, 0), policies) as rt:
+            run = rt.io.run
+
+            async def ordered_run(*args, **kwargs):
+                if case == 'detached' and kwargs.get('client_step') == (1,):
+                    await entered.wait()
+                return await run(*args, **kwargs)
+
+            monkeypatch.setattr(rt.io, 'run', ordered_run)
+            handle = await rt.submit('echo', {'text': 'same question'})
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                if case == 'detached':
+                    record = await asyncio.wait_for(rt.wait(handle.task_id), 5)
+                    assert record.failure['code'] == 'RESOURCE_BUSY' and not calls
+            finally:
+                release.set()
+            if case != 'detached':
+                record = await rt.wait(handle.task_id)
+                assert record.status == 'succeeded'
+        async with open_reader(tmp_path) as reader:
+            assert calls == [('model', 'offline rate')] and acquisitions == [(mode, True)]
+            assert client.rate_limiter is limiter and await reader.get(handle.task_id) == record
+            work = (await reader.events(handle.task_id, view='program')).events
+            admitted = [e.work_id for e in work if e.kind == 'work.admitted']
+            completed = [e.work_id for e in work if e.kind == 'work.finished' and e.payload['status'] == 'succeeded']
+            assert admitted == completed and len(completed) == (4 if case == 'cached-after-generation' else 2)
+            rejected = [e.work_id for e in work if e.kind == 'work.rejected']
+            assert rejected == ([record.failure['work_id']] if case == 'detached' else [])
+            model = (await reader.events(handle.task_id, view='model')).events
+            assert [(e.round_id, e.kind, e.call_ref, e.payload) for e in model] == [
+                (1, 'model.feedback', 'fee', {'phase': 'input', 'text': 'offline rate'}),
+                (1, 'model.plan', None, {'phase': 'output', 'summary': 'check rate'})]
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
 

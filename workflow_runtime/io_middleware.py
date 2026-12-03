@@ -1,4 +1,6 @@
 """Admit executable client and tool steps, not composition containers or the Agent."""
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from functools import partial
 
 from langchain.agents.middleware import AgentMiddleware
@@ -47,43 +49,56 @@ class _ParallelClientBranch(_AsyncClientInvocation):
 class _AdmittedClientStep(_AsyncClientInvocation):
     """Forward the original input, kwargs and callback config without adding a trace run."""
 
-    def __init__(self, client: Runnable, io: IODispatch, context: RunContext, path: tuple[int, ...]):
+    def __init__(self, client: Runnable, io: IODispatch, context: RunContext, path: tuple[int, ...],
+                 observe_generation: Callable[[], AbstractContextManager[None]]):
         self.io = io
         self.context = context
         self.path = path
         self.blocking = _sync_model_leaf(client)
+        self.observe_generation = observe_generation
         self.call = client.invoke if self.blocking else client.ainvoke
 
     async def ainvoke(self, input, config: RunnableConfig | None = None, **kwargs):
-        return await self.io.run(self.context, 'model', partial(self.call, input, config, **kwargs),
+        def invoke():
+            with self.observe_generation():
+                return self.call(input, config, **kwargs)
+
+        async def ainvoke():
+            with self.observe_generation():
+                return await self.call(input, config, **kwargs)
+
+        return await self.io.run(self.context, 'model', invoke if self.blocking else ainvoke,
                                  blocking=self.blocking, client_step=self.path)
 
 
 class IOMiddleware(AgentMiddleware):
-    def __init__(self, io: IODispatch, context: RunContext, project_call_ref):
+    def __init__(self, io: IODispatch, context: RunContext, project_call_ref,
+                 observe_model: Callable[[BaseChatModel], AbstractContextManager[None]]):
         self.io = io
         self.context = context
         self.project_call_ref = project_call_ref
+        self.observe_model = observe_model
 
-    def _admit_client_leaves(self, client: Runnable, path: tuple[int, ...] = ()) -> Runnable:
+    def _admit_client_leaves(self, client: Runnable, model: BaseChatModel, path: tuple[int, ...] = ()) -> Runnable:
         # Containers keep their own config merging, callbacks and task coordination.
         # A container must not own a slot: its await may end before a child thread.
         if isinstance(client, RunnableBinding) and type(client).ainvoke is RunnableBinding.ainvoke:
-            return client.model_copy(update={'bound': self._admit_client_leaves(client.bound, path)})
+            return client.model_copy(update={'bound': self._admit_client_leaves(client.bound, model, path)})
         if isinstance(client, RunnableSequence) and type(client).ainvoke is RunnableSequence.ainvoke:
-            steps = [self._admit_client_leaves(step, (*path, i)) for i, step in enumerate(client.steps)]
+            steps = [self._admit_client_leaves(step, model, (*path, i)) for i, step in enumerate(client.steps)]
             return client.model_copy(update={'first': steps[0], 'middle': steps[1:-1], 'last': steps[-1]})
         if isinstance(client, RunnableParallel) and type(client).ainvoke is RunnableParallel.ainvoke:
-            branches = {key: _ParallelClientBranch(self._admit_client_leaves(step, (*path, i)), self.io)
+            branches = {key: _ParallelClientBranch(self._admit_client_leaves(step, model, (*path, i)), self.io)
                         for i, (key, step) in enumerate(client.steps__.items())}
             return client.model_copy(update={'steps__': branches})
 
-        return _AdmittedClientStep(client, self.io, self.context, path)
+        observed = client if isinstance(client, BaseChatModel) else model
+        return _AdmittedClientStep(client, self.io, self.context, path, partial(self.observe_model, observed))
 
     async def awrap_model_call(self, request, handler):
         def after_binding(bind):
             def bind_client(*args, **kwargs):
-                return self._admit_client_leaves(bind(*args, **kwargs))
+                return self._admit_client_leaves(bind(*args, **kwargs), request.model)
             return bind_client
 
         # Let the provider perform its usual tool binding. Decorate the *returned*
