@@ -158,3 +158,9 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 - 命中模型缓存的请求不会产生投递证据。实际生成结束或报错后，同一轮的文本反馈在一个事务中落库；读取器不会看到只提交一半的输入。
 - `model.plan`（显式 `Plan:` / `计划：` 或 `write_todos`）和 `model.tool_choice` 是该轮输出。采集器不查询隐藏推理、工具附件或完整状态，不二次裁剪已投递反馈。凭据键值和 Bearer 标记会脱敏；对没有标签的敏感字符串，宿主可在 `RuntimePolicies(sensitive_values=(... ,))` 指定需要从证据中遮盖的字面值。
 - 工作流支持单节点或按声明绑定产物的顺序链，不提供资源限流。不支持的库版本返回 `UNSUPPORTED_STORE_VERSION`，不会自动降级或重建。
+
+### 可选终点评估
+
+主题可在 `WorkflowDefinition(evaluator=...)` 注册 `async def evaluate(record: TaskRecord) -> str`。插件收到已提交的执行终态快照，可读取 `record.result`、`record.failure` 和 `record.nodes` 中已有的声明产物。返回值是一条可公开的文本回执；写入 `evaluation_receipt` 前会按凭据标签和 `RuntimePolicies.sensitive_values` 脱敏。
+
+未配置时 `evaluation_status` 是 `not_configured`。配置后，执行期间为 `waiting`；赢得终态事务的收尾方提交 `pending` 后才调用插件。`get` 此时已能读到执行结果，`wait` 等到回执（`succeeded`）或错误（`error`）。抛错或返回非字符串只写程序事件 `evaluation.error`（`code=EVALUATION_FAILED`），不泄露原异常、不重跑节点。新宿主把旧的未完成评估标为 `interrupted`，不补调、不虚构回执。运行 `python -m examples.terminal_evaluation` 可离线观察正常收尾、错误和崩溃接管。

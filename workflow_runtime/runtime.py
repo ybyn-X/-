@@ -10,6 +10,8 @@ from .bindings import BindingError, declared_output
 from .compiler import GraphContext, compile_workflow
 from .contracts import StoreUnavailable, TaskHandle, TaskRecord, WorkflowError
 from .definition import RuntimePolicies, WorkflowDefinition, encode_json, prepare_inputs
+from .evaluation import evaluate_terminal, recover_evaluations
+from .evidence import EvidenceRedactor
 from .host import open_host_store
 from .journal import Journal, RunContext
 from .lifecycle import Lifecycle
@@ -62,7 +64,7 @@ class WorkflowRuntime(WorkflowReader):
 
         async def admit():
             ctx = RunContext(uuid4().hex)
-            await self.lifecycle.accept(ctx, topic)
+            await self.lifecycle.accept(ctx, topic, evaluate=definition.evaluator is not None)
             job = asyncio.create_task(self._execute(ctx, definition, graph, agents, inputs, workspace))
             self._pending[ctx.task_id] = job
             job.add_done_callback(lambda completed: self._finished(ctx.task_id, completed))
@@ -107,11 +109,17 @@ class WorkflowRuntime(WorkflowReader):
         except StoreUnavailable:
             raise
         except NodeFailure as exc:
-            await self.lifecycle.end_task(ctx, 'failed', failure=exc.failure)
+            await self._finish_task(ctx, definition, 'failed', failure=exc.failure)
         except Exception:
-            await self.lifecycle.end_task(ctx, 'failed', failure={'code': 'WORKFLOW_FAILED'})
+            await self._finish_task(ctx, definition, 'failed', failure={'code': 'WORKFLOW_FAILED'})
         else:
-            await self.lifecycle.end_task(ctx, 'succeeded', result=result)
+            await self._finish_task(ctx, definition, 'succeeded', result=result)
+
+    async def _finish_task(self, ctx, definition, status, *, result=None, failure=None):
+        won = await self.lifecycle.end_task(ctx, status, result=result, failure=failure)
+        if won and definition.evaluator is not None:
+            await evaluate_terminal(definition.evaluator, await self.get(ctx.task_id), self.journal,
+                                    EvidenceRedactor(self.policies.sensitive_values))
 
     async def wait(self, task_id: str) -> TaskRecord:
         job = self._pending.get(task_id)
@@ -133,7 +141,7 @@ async def open_runtime(
 ) -> AsyncIterator[WorkflowRuntime]:
     if limits is not None:
         raise ValueError('resource limits are not supported')
-    async with open_host_store(Path(data_dir)) as (store, epoch):
+    async with open_host_store(Path(data_dir), recover_evaluations=recover_evaluations) as (store, epoch):
         runtime = WorkflowRuntime(definitions, data_dir, store, epoch, policies or RuntimePolicies())
         try:
             yield runtime
