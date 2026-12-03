@@ -35,9 +35,16 @@ class Lifecycle:
 
     async def end_node(self, ctx, status, output=None):
         def finish(db, at):
-            db.execute('UPDATE node_runs SET status=?,ended_at=?,output=? WHERE task_id=? AND node_run_id=?',
-                       (status, at, encode_json(output), ctx.task_id, ctx.node_run_id))
-        await self.journal.emit(ctx, Event('node.' + status), transition=finish)
+            changed = db.execute("""UPDATE node_runs SET status=?,ended_at=?,output=?
+                                 WHERE task_id=? AND node_run_id=? AND status='running'""",
+                                 (status, at, encode_json(output), ctx.task_id, ctx.node_run_id))
+            if not changed.rowcount:
+                # Cancellation can race either the start write or the original terminal write.
+                raise _TerminalAlreadyFixed
+        try:
+            await self.journal.emit(ctx, Event('node.' + status), transition=finish)
+        except _TerminalAlreadyFixed:
+            return
 
     async def end_task(self, ctx, status, *, result=None, failure=None) -> bool:
         def finish(db, at):

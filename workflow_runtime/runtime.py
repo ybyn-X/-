@@ -1,7 +1,7 @@
 """Durable submission, background execution and a draining async host lifetime."""
 import asyncio
 from collections.abc import AsyncIterator, Iterable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -87,6 +87,14 @@ class WorkflowRuntime(WorkflowReader):
     async def _execute(self, ctx, definition, graph, agents, inputs, workspace):
         async def run_node(spec, prepare_input, parents, is_join):
             node = RunContext(ctx.task_id, uuid4().hex, spec.node_key)
+            try:
+                return await execute_node(node, spec, prepare_input, parents, is_join)
+            except asyncio.CancelledError:
+                # Let the graph owner commit cleanup outside the cancelled branch, before task finalization.
+                cancelled_nodes.push_async_callback(self.lifecycle.end_node, node, 'failed')
+                raise
+
+        async def execute_node(node, spec, prepare_input, parents, is_join):
             await self.lifecycle.start_node(node, parents, is_join)
             try:
                 state = await invoke_agent(agents[spec.node_key], prepare_input(), node,
@@ -121,7 +129,9 @@ class WorkflowRuntime(WorkflowReader):
 
         await self.lifecycle.start_task(ctx)
         try:
-            state = await graph.ainvoke({'inputs': inputs}, context=GraphContext(run_node, record_edge, record_edge_error))
+            async with AsyncExitStack() as cancelled_nodes:
+                context = GraphContext(run_node, record_edge, record_edge_error)
+                state = await graph.ainvoke({'inputs': inputs}, context=context)
             result = definition.final_output({key: node.output for key, node in state['completed'].items()})
             encode_json(result)
         except StoreUnavailable:

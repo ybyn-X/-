@@ -7,7 +7,9 @@ import json
 import pytest
 
 from examples.selected_branches import BranchBarrier, BranchModel, SIDES, run_selection, selected_branches
-from workflow_runtime import EdgeSpec, InputBinding, RouteDecision, RuntimePolicies, open_reader, open_runtime
+from workflow_runtime import (
+    EdgeSpec, InputBinding, RouteDecision, RuntimeLimits, RuntimePolicies, open_reader, open_runtime,
+)
 
 
 @pytest.mark.parametrize(('mode', 'order'), [('left', ('left',)), ('right', ('right',)), ('empty', ()),
@@ -57,6 +59,99 @@ def test_only_selected_models_enter_and_join_once_after_last_commit(tmp_path, mo
         assert decisions == {**{('route', side): (side in order, 'route mode: ' + mode) for side in SIDES},
                              ('route', 'join'): (mode == 'empty', 'route mode: ' + mode),
                              **{(side, 'join'): (True, 'unconditional') for side in order}}
+
+    asyncio.run(scenario())
+
+
+def test_selected_sibling_overload_finishes_started_nodes_before_evaluation(tmp_path):
+    async def scenario():
+        snapshots = []
+
+        async def evaluate(record):
+            snapshots.append(record)
+            return 'checked failure'
+
+        barrier = BranchBarrier()
+        policies = RuntimePolicies(model_factory=lambda name: BranchModel(barrier=barrier))
+        definition = replace(selected_branches(), evaluator=evaluate)
+        async with open_runtime([definition], tmp_path, limits=RuntimeLimits(1, 0), policies=policies) as runtime:
+            handle = await runtime.submit('fork', {'mode': 'both'})
+            try:
+                record = await asyncio.wait_for(runtime.wait(handle.task_id), 5)
+            finally:
+                for release in barrier.release.values():
+                    release.set()
+
+        async with open_reader(tmp_path) as reader:
+            assert await reader.get(handle.task_id) == record
+            events = (await reader.events(handle.task_id, view='program')).events
+        assert snapshots == [replace(record, evaluation_status='pending', evaluation_receipt=None)]
+        assert record.status == 'failed' and record.failure['code'] == 'RESOURCE_BUSY'
+        assert record.evaluation_status == 'succeeded' and record.evaluation_receipt == 'checked failure'
+        rejected = record.failure['node_key']
+        admitted, = [side for side in SIDES if barrier.entered[side].is_set()]
+        assert {admitted, rejected} == set(SIDES) and barrier.calls == {'route': 1, admitted: 1}
+        nodes = {node.node_key: node for node in record.nodes}
+        assert nodes.keys() == {'route', *SIDES} and record.failure['node_run_id'] == nodes[rejected].node_run_id
+        assert nodes['route'].status == 'succeeded' and all(nodes[side].status == 'failed' for side in SIDES)
+        failed, = [e for e in events if e.kind == 'task.failed']
+        for node in record.nodes:
+            start, end = [e for e in events if e.node_run_id == node.node_run_id and e.kind.startswith('node.')]
+            assert start.kind == 'node.started' and end.kind == 'node.' + node.status
+            assert node.ended_at and end.at == node.ended_at
+            assert end.seq < failed.seq
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('boundary', ['before-start', 'after-success'])
+def test_sibling_cancellation_preserves_committed_node_transitions(tmp_path, monkeypatch, boundary):
+    async def scenario():
+        barrier = BranchBarrier()
+        for release in barrier.release.values():
+            release.set()
+        policies = RuntimePolicies(model_factory=lambda name: BranchModel(barrier=barrier))
+        at_boundary, unblock = asyncio.Event(), asyncio.Event()
+
+        def fail_route(output):
+            raise ValueError('stop after right branch')
+
+        definition = selected_branches()
+        edges = tuple(replace(e, condition=fail_route) if e.source == 'right' else e for e in definition.edges)
+        async with open_runtime([replace(definition, edges=edges)], tmp_path, policies=policies) as runtime:
+            start, end = runtime.lifecycle.start_node, runtime.lifecycle.end_node
+
+            async def start_node(ctx, parents, is_join):
+                if ctx.node_key == 'left' and boundary == 'before-start':
+                    at_boundary.set()
+                    await unblock.wait()
+                await start(ctx, parents, is_join)
+
+            async def end_node(ctx, status, output=None):
+                if ctx.node_key == 'right':
+                    await at_boundary.wait()
+                await end(ctx, status, output)
+                if ctx.node_key == 'left' and status == 'succeeded' and boundary == 'after-success':
+                    at_boundary.set()
+                    await unblock.wait()
+
+            monkeypatch.setattr(runtime.lifecycle, 'start_node', start_node)
+            monkeypatch.setattr(runtime.lifecycle, 'end_node', end_node)
+            handle = await runtime.submit('fork', {'mode': 'both'})
+            try:
+                record = await asyncio.wait_for(runtime.wait(handle.task_id), 5)
+            finally:
+                unblock.set()
+        async with open_reader(tmp_path) as reader:
+            events = (await reader.events(handle.task_id, view='program')).events
+            assert record == await reader.get(handle.task_id)
+        assert at_boundary.is_set() and record.failure == {'code': 'WORKFLOW_FAILED'}
+        expected = {'route', 'right'} if boundary == 'before-start' else {'route', *SIDES}
+        assert {n.node_key for n in record.nodes} == expected
+        for node in record.nodes:
+            assert node.status == 'succeeded' and node.output is not None and node.ended_at
+            assert [e.kind for e in events if e.node_run_id == node.node_run_id and e.kind.startswith('node.')] == [
+                'node.started', 'node.succeeded']
 
     asyncio.run(scenario())
 
