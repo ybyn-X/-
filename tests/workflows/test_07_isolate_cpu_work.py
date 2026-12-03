@@ -4,6 +4,7 @@ from concurrent.futures import ProcessPoolExecutor
 import json
 import os
 from pathlib import Path
+import sys
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -241,6 +242,24 @@ def test_only_kernel_entry_to_return_counts_even_if_result_is_not_json(monkeypat
 def test_cpu_limits_require_explicit_integer_capacity(active, queue):
     with pytest.raises(ValueError):
         RuntimeLimits(1, 1, active, queue)
+
+
+def test_cpu_active_limit_honors_platform_process_pool_maximum():
+    assert RuntimeLimits(1, 0, 61, 0).cpu_active_limit == 61
+    if sys.platform == 'win32':
+        with pytest.raises(ValueError, match='cpu_active_limit.*61'):
+            RuntimeLimits(1, 0, 62, 0)
+    else:
+        assert RuntimeLimits(1, 0, 62, 0).cpu_active_limit == 62
+
+
+def named_runtime(runtime: str) -> str:
+    return runtime
+
+
+def test_cpu_tool_rejects_reserved_runtime_parameter_at_registration():
+    with pytest.raises(ValueError, match='runtime.*reserved'):
+        cpu_tool(f'{PROBES}:named_runtime')
 
 
 class MustNotTravel(Exception):

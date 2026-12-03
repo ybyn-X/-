@@ -177,7 +177,7 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 
 ### 受信 CPU 工具
 
-在 Agent 的 `config.toml` 注册核函数，然后用 `RuntimeLimits(io_active_limit=1, io_queue_limit=1, cpu_active_limit=1, cpu_queue_limit=1)` 打开宿主。CPU 的默认容量为一个执行位、零个等待位；未启用 `RuntimeLimits` 时不能运行 CPU 工具。
+在 Agent 的 `config.toml` 注册核函数，然后用 `RuntimeLimits(io_active_limit=1, io_queue_limit=1, cpu_active_limit=1, cpu_queue_limit=1)` 打开宿主。CPU 的默认容量为一个执行位、零个等待位；未启用 `RuntimeLimits` 时不能运行 CPU 工具。Windows 的 `ProcessPoolExecutor` 最多支持 61 个工作进程，因此 `cpu_active_limit` 超过 61 时，构造 `RuntimeLimits` 就会报错。
 
 ```toml
 [tools.calculate]
@@ -186,7 +186,7 @@ ref = "workflow_runtime.cpu_tools:cpu_tool"
 kernel = "examples.cpu_isolation:sum_squares"
 ```
 
-核函数必须是可导入的同步顶层函数，使用具名、有类型注解的参数，接受并返回 JSON 值。调用方只能选择已绑定的工具并满足其参数约束，不能传入新的导入路径。工具外壳留在宿主；准入成功后才把受信目标和 JSON 参数送入 `spawn` 进程池。进程池不是安全沙箱。启动宿主的脚本请使用 `if __name__ == '__main__':` 保护入口。
+核函数必须是可导入的同步顶层函数，使用具名、有类型注解的参数，接受并返回 JSON 值。核函数不能声明名为 `runtime` 的参数：LangGraph 保留该名称，用于注入宿主的 `ToolRuntime`。调用方只能选择已绑定的工具并满足其参数约束，不能传入新的导入路径。工具外壳留在宿主；准入成功后才把受信目标和 JSON 参数送入 `spawn` 进程池。进程池不是安全沙箱。启动宿主的脚本请使用 `if __name__ == '__main__':` 保护入口。
 
 运行 `python -m examples.cpu_isolation`：离线模型先选择 `calculate`，另一次调用占住 I/O 位时核函数仍进入子进程。反过来，核尚未放行时独立的模型调用已完成。示例对照宿主与子进程 PID，再从原任务读回平方和 55。程序视图中 `resource="cpu"` 的 `execution_ns` 只覆盖核函数入口至返回；`dispatch_ns` 还包含进程启动、传输和收回结果。进程失联时任务失败，工作记录保留 `failure_phase` 和 `execution_missing_reason`，实际执行时间为 `null`。不重放失联工作；关闭并重新打开宿主才能使用新的进程池。
 

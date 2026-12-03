@@ -8,6 +8,7 @@ from contextvars import copy_context
 from dataclasses import dataclass
 import json
 from multiprocessing import get_context
+import sys
 from time import perf_counter_ns
 from uuid import uuid4
 
@@ -32,6 +33,8 @@ class RuntimeLimits:
                 value = getattr(self, name)
                 if type(value) is not int or value < minimum:
                     raise ValueError(f'{name} must be an integer >= {minimum}')
+        if sys.platform == 'win32' and self.cpu_active_limit > 61:
+            raise ValueError('cpu_active_limit must be <= 61 for ProcessPoolExecutor on Windows')
 
 
 class DispatchFailure(WorkflowError, GraphBubbleUp):
