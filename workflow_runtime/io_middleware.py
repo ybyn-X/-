@@ -3,7 +3,7 @@ from functools import partial
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel, SimpleChatModel
-from langchain_core.runnables import RunnableBinding, RunnableConfig, RunnableLambda
+from langchain_core.runnables import Runnable, RunnableBinding, RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool, StructuredTool, Tool
 
 from .dispatch import IODispatch
@@ -11,8 +11,12 @@ from .journal import RunContext
 
 
 def _sync_model(client):
-    while isinstance(client, RunnableBinding):
+    while isinstance(client, RunnableBinding) and type(client).ainvoke is RunnableBinding.ainvoke:
         client = client.bound
+    if type(client).ainvoke is Runnable.ainvoke:
+        return True  # Runnable's default async path submits invoke to the loop executor.
+    if isinstance(client, RunnableLambda) and type(client).ainvoke is RunnableLambda.ainvoke:
+        return type(client)._ainvoke is RunnableLambda._ainvoke and not hasattr(client, 'afunc')
     return (isinstance(client, BaseChatModel) and type(client).ainvoke is BaseChatModel.ainvoke
             and type(client)._agenerate in (BaseChatModel._agenerate, SimpleChatModel._agenerate))
 

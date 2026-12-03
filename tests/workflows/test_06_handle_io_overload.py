@@ -8,12 +8,14 @@ import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_core.tools import tool
 
 from examples.io_overload import demo_case
 from examples.single_node_workflow import echo_definition
 from workflow_runtime import RuntimeLimits, RuntimePolicies, open_reader, open_runtime
 from workflow_runtime import dispatch
+from workflow_runtime.agent_binding import invoke_agent, load_node_definitions
 from workflow_runtime.dispatch import IODispatch, ResourceBusy
 from workflow_runtime.journal import Journal, RunContext
 
@@ -262,3 +264,80 @@ def test_thread_entry_excludes_executor_handoff_and_failure_returns_slot(monkeyp
         finally:
             await io.close()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('stage', 'model_retries'), [('model', 0), ('model', 1), ('tool', 0)])
+def test_retry_middleware_cannot_convert_admission_denial(tmp_path, stage, model_retries):
+    (tmp_path / 'defaults.toml').write_text(
+        '[[middleware]]\nref="langchain.agents.middleware:ModelRetryMiddleware"\nmax_retries=0\n'
+        '[[middleware]]\nref="langchain.agents.middleware:ToolRetryMiddleware"\nmax_retries=1\ninitial_delay=0\n',
+        encoding='utf-8')
+
+    async def scenario():
+        data, handles, gate = await demo_case(tmp_path, stage)
+        async with open_reader(data) as reader:
+            task_id = handles['C'].task_id
+            denied = await reader.get(task_id)
+            assert denied.status == 'failed' and denied.result is None and denied.nodes[0].output is None
+            assert denied.failure['code'] == 'RESOURCE_BUSY' and denied.failure['stage'] == stage
+            events = (await reader.events(task_id, view='program')).events
+            rejection, = [e for e in events if e.kind == 'work.rejected']
+            assert rejection.work_id == denied.failure['work_id']
+            assert not any(e.kind == 'model.feedback' for e in events)
+            assert not any(label == 'C' for label, _, _ in gate.feedback)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('binding', ['lambda', 'default_ainvoke'])
+def test_cancel_sync_runnable_binding_keeps_slot_until_worker_returns(binding):
+    entered, release = threading.Event(), threading.Event()
+    entries = []
+
+    class GatedBinding(SyncClient):
+        def bind_tools(self, tools, **kwargs):
+            invoke_model = self.invoke
+
+            class SyncRunnable(Runnable):
+                def invoke(self, input, config=None, **kwargs):
+                    return invoke_model(input, config, **kwargs)
+
+            client = RunnableLambda(invoke_model) if binding == 'lambda' else SyncRunnable()
+            return client.with_config(tags=['bound-client'])
+
+        def _generate(self, messages, **kwargs):
+            label = messages[-1].content
+            entries.append((label, threading.current_thread().name))
+            if label == 'A':
+                entered.set()
+                assert release.wait(10)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=label))])
+
+    async def scenario():
+        probe = EventProbe()
+        io = IODispatch(RuntimeLimits(1, 0), probe)
+        policies = RuntimePolicies(model_factory=lambda _: GatedBinding())
+        agent = load_node_definitions(echo_definition(), policies)['reply']
+
+        def call(label):
+            return invoke_agent(agent, {'messages': [('user', label)]}, RunContext(label), probe, policies, None, io)
+
+        a = asyncio.create_task(call('A'))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            admitted = await probe.next('A', 'work.admitted')
+            a.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await a
+            with pytest.raises(ResourceBusy):
+                await call('B')
+            await probe.next('B', 'work.rejected')
+            assert admitted['mode'] == 'thread' and len(entries) == 1
+            release.set()
+            assert (await probe.next('A', 'work.finished'))['status'] == 'succeeded'
+            assert (await call('C'))['messages'][-1].content == 'C'
+            assert [label for label, _ in entries] == ['A', 'C']
+            assert all(name.startswith('workflow-io') for _, name in entries)
+        finally:
+            release.set()
+            await io.close()
+    asyncio.run(asyncio.wait_for(scenario(), 15))

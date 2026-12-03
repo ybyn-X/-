@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from time import perf_counter_ns
 from uuid import uuid4
 
+from langgraph.errors import GraphBubbleUp
+
 from .contracts import WorkflowError
 from .journal import Event, Journal, RunContext
 
@@ -24,7 +26,9 @@ class RuntimeLimits:
                 raise ValueError(f'{name} must be an integer >= {minimum}')
 
 
-class ResourceBusy(WorkflowError):
+class ResourceBusy(WorkflowError, GraphBubbleUp):
+    """Admission denial must cross Agent retry/error handlers as graph control flow."""
+
     def __init__(self, details: dict):
         super().__init__('RESOURCE_BUSY')
         self.details = details
