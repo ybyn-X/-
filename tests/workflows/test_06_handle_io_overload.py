@@ -1,6 +1,7 @@
 """Observe admission before pool submission; do not estimate ordering from elapsed time."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import ContextVar
 import sqlite3
 import threading
@@ -20,7 +21,9 @@ from workflow_runtime import dispatch
 from workflow_runtime.agent_binding import invoke_agent, load_node_definitions
 from workflow_runtime.contracts import StoreUnavailable
 from workflow_runtime.dispatch import IODispatch, ResourceBusy
-from workflow_runtime.journal import Journal, RunContext
+from workflow_runtime.host import open_host_store
+from workflow_runtime.journal import Event, Journal, RunContext
+from workflow_runtime.lifecycle import Lifecycle
 from workflow_runtime.sqlite_store import SQLiteStore
 
 
@@ -477,12 +480,40 @@ def test_mixed_client_cancellation_tracks_real_worker(binding, monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
-def test_normal_close_drains_surviving_parallel_branch_and_last_journal_write(tmp_path, monkeypatch):
+def refuse_sqlite_commit(db):
+    def authorize(action, op, *_):
+        if (action, op) == (sqlite3.SQLITE_TRANSACTION, 'COMMIT'):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    db.set_authorizer(authorize)
+    try:
+        db.commit()
+    finally:
+        db.set_authorizer(None)
+
+
+@pytest.mark.parametrize('refuse_last', [False, True], ids=['committed', 'detached-rollback'])
+def test_normal_close_drains_surviving_parallel_branch_and_last_journal_write(tmp_path, monkeypatch, refuse_last):
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
         writing, allow_commit = asyncio.Event(), asyncio.Event()
         closing, dispatch_closed = asyncio.Event(), asyncio.Event()
-        calls, settlement = [], []
+        calls, settlement, refused = [], [], []
+        record = None
+
+        if refuse_last:
+            original_commit = SQLiteStore._commit
+
+            def deny_last_commit(store, db):
+                row = db.execute("SELECT work_id FROM events WHERE kind='work.finished' "
+                                 "AND json_extract(payload,'$.client_step')='[0,1]'").fetchone()
+                if row is not None and not refused:
+                    refused.append(row[0])
+                    refuse_sqlite_commit(db)
+                original_commit(store, db)
+
+            monkeypatch.setattr(SQLiteStore, '_commit', deny_last_commit)
 
         class ParallelClient(SyncClient):
             def bind_tools(self, tools, **kwargs):
@@ -503,6 +534,7 @@ def test_normal_close_drains_surviving_parallel_branch_and_last_journal_write(tm
                 return RunnableParallel(survivor=RunnableLambda(first) | RunnableLambda(last), denied=denied)
 
         async def host():
+            nonlocal record
             policies = RuntimePolicies(model_factory=lambda _: ParallelClient())
             async with open_runtime([echo_definition()], tmp_path, RuntimeLimits(1, 0), policies) as rt:
                 emit, close, run = rt.journal.emit, rt.io.close, rt.io.run
@@ -517,16 +549,22 @@ def test_normal_close_drains_surviving_parallel_branch_and_last_journal_write(tm
                     if last_finish:
                         writing.set()
                         await allow_commit.wait()
-                    result = await emit(ctx, event, *args, **kwargs)
+                    try:
+                        result = await emit(ctx, event, *args, **kwargs)
+                    except StoreUnavailable:
+                        settlement.append('last.rollback')
+                        raise
                     if last_finish:
                         settlement.append('last.commit')
                     return result
 
                 async def observe_close():
                     closing.set()
-                    await close()
-                    settlement.append('dispatch.closed')
-                    dispatch_closed.set()
+                    try:
+                        await close()
+                    finally:
+                        settlement.append('dispatch.closed')
+                        dispatch_closed.set()
 
                 monkeypatch.setattr(rt.io, 'run', ordered_run)
                 monkeypatch.setattr(rt.journal, 'emit', gated_emit)
@@ -535,7 +573,6 @@ def test_normal_close_drains_surviving_parallel_branch_and_last_journal_write(tm
                 record = await rt.wait(handle.task_id)
                 assert record.status == 'failed' and record.failure['code'] == 'RESOURCE_BUSY'
                 assert not release.is_set(), 'wait must not join the surviving sibling'
-            return record
 
         task = asyncio.create_task(host())
         try:
@@ -548,20 +585,24 @@ def test_normal_close_drains_surviving_parallel_branch_and_last_journal_write(tm
         finally:
             release.set()
             allow_commit.set()
-            record = await asyncio.wait_for(task, 5)
-        assert calls == ['first', 'last'] and settlement == ['last.commit', 'dispatch.closed']
+            with pytest.raises(StoreUnavailable, match='STORE_UNAVAILABLE') if refuse_last else nullcontext():
+                await asyncio.wait_for(task, 5)
+        assert calls == ['first', 'last']
+        assert settlement == [('last.rollback' if refuse_last else 'last.commit'), 'dispatch.closed']
         async with open_reader(tmp_path) as reader:
             assert await reader.get(record.task_id) == record
             events = (await reader.events(record.task_id, view='program')).events
             work = [e for e in events if e.layer == 'dispatch']
             admitted = {e.work_id for e in work if e.kind == 'work.admitted'}
             finished = [e for e in work if e.kind == 'work.finished']
-            assert len(admitted) == len(finished) == 2
-            assert {e.work_id for e in finished} == admitted
+            assert len(admitted) == 2 and len(refused) == int(refuse_last)
+            assert {e.work_id for e in finished} == admitted - set(refused)
             assert [(e.payload['client_step'], e.payload['mode'], e.payload['status']) for e in finished] == [
-                ([0, 0], 'async', 'succeeded'), ([0, 1], 'async', 'succeeded')]
+                ([0, i], 'async', 'succeeded') for i in range(2 - int(refuse_last))]
             rejected, = [e for e in work if e.kind == 'work.rejected']
             assert rejected.work_id == record.failure['work_id'] and rejected.payload['client_step'] == [1]
+        async with open_host_store(tmp_path):  # Even the error exit released the host lock and writer.
+            pass
     asyncio.run(asyncio.wait_for(scenario(), 20))
 
 
@@ -577,16 +618,7 @@ def test_refused_dispatch_completion_commit_bypasses_retry_on_original_task(tmp_
         if refused or row is None:
             return commit(self, db)
         refused.append(row[0])
-        def authorize(action, op, *_):
-            if (action, op) == (sqlite3.SQLITE_TRANSACTION, 'COMMIT'):
-                return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
-
-        db.set_authorizer(authorize)
-        try:
-            commit(self, db)
-        finally:
-            db.set_authorizer(None)
+        refuse_sqlite_commit(db)
 
     def shipping_fee(subtotal_yuan: int) -> str:
         """Read the offline rate."""
@@ -629,3 +661,73 @@ def test_refused_dispatch_completion_commit_bypasses_retry_on_original_task(tmp_
             assert [e.kind for e in events if e.work_id == work_id] == ['work.admitted']
             assert not any(e.kind in ('task.succeeded', 'node.succeeded', 'model.feedback') for e in events)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('cancel_inside', [False, True], ids=['returned', 'cancelled-in-operation'])
+def test_cancelling_native_caller_cannot_cancel_queued_finish_transaction(tmp_path, monkeypatch, cancel_inside):
+    async def scenario():
+        ctx = RunContext('queued-finish', 'native-run', 'native')
+        entered, return_now = asyncio.Event(), asyncio.Event()
+        occupied, free_writer = threading.Event(), threading.Event()
+        queued = asyncio.Queue()
+
+        async def native():
+            entered.set()
+            await return_now.wait()
+            return 'result'
+
+        def occupy_writer(db):
+            occupied.set()
+            assert free_writer.wait(10)
+
+        async with open_host_store(tmp_path) as (store, epoch):
+            journal = Journal(store)
+            lifecycle = Lifecycle(journal, epoch)
+            task = RunContext(ctx.task_id)
+            await lifecycle.accept(task, 'offline')
+            await lifecycle.start_task(task)
+            await lifecycle.start_node(ctx, [])
+            io = IODispatch(RuntimeLimits(1, 0), journal)
+            caller = asyncio.create_task(io.run(ctx, 'tool', native, blocking=False, call_ref='A'))
+            await asyncio.wait_for(entered.wait(), 5)
+            barrier = asyncio.create_task(store.write(occupy_writer))
+            try:
+                assert await asyncio.to_thread(occupied.wait, 5)
+                submit = store._writer.submit
+
+                def observe_submit(*args, **kwargs):
+                    future = submit(*args, **kwargs)
+                    queued.put_nowait(future)
+                    return future
+
+                monkeypatch.setattr(store._writer, 'submit', observe_submit)
+                if cancel_inside:
+                    caller.cancel()  # The native operation itself must remain cancellable.
+                else:
+                    return_now.set()
+                finish = await asyncio.wait_for(queued.get(), 5)
+                assert not finish.running() and not finish.done()
+                return_now.set()
+                # B attempts admission before A's caller cancels and before A's commit.
+                other = asyncio.create_task(io.run(ctx, 'tool', native, blocking=False, call_ref='B'))
+                await asyncio.wait_for(queued.get(), 5)
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+            finally:
+                free_writer.set()
+                await barrier
+            assert await other == 'result', 'finishing a journal write must not hold an I/O slot'
+            await journal.emit(task, Event('control.committed'))
+            await io.close()
+        async with open_reader(tmp_path) as reader:
+            events = (await reader.events(ctx.task_id, view='program')).events
+            assert any(e.kind == 'control.committed' for e in events)
+            for ref in ['A', 'B']:
+                admission, completion = [e for e in events if e.call_ref == ref]
+                assert (admission.kind, completion.kind) == ('work.admitted', 'work.finished')
+                assert completion.work_id == admission.work_id
+                assert completion.payload['status'] == ('failed' if ref == 'A' and cancel_inside else 'succeeded')
+                assert completion.payload['dispatch_ns'] >= completion.payload['execution_ns'] >= 0
+            assert not finish.cancelled()
+    asyncio.run(asyncio.wait_for(scenario(), 15))

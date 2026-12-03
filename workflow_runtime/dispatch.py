@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from langgraph.errors import GraphBubbleUp
 
-from .contracts import WorkflowError
+from .contracts import StoreUnavailable, WorkflowError
 from .journal import Event, Journal, RunContext
 
 
@@ -34,6 +34,12 @@ class ResourceBusy(WorkflowError, GraphBubbleUp):
         self.details = details
 
 
+class DispatchStoreUnavailable(StoreUnavailable):
+    def __init__(self, work_id: str):
+        super().__init__()
+        self.work_id = work_id
+
+
 class IODispatch:
     def __init__(self, limits: RuntimeLimits, journal: Journal):
         self.limits = limits
@@ -42,6 +48,7 @@ class IODispatch:
         self._active = 0
         self._waiters: deque[asyncio.Future[int]] = deque()
         self._inflight: set[asyncio.Task] = set()
+        self._unreported_writes: set[str] = set()
 
     def _release(self):
         if self._waiters:
@@ -62,8 +69,13 @@ class IODispatch:
             fields['client_step'] = list(client_step)
 
         async def emit(kind, **payload):
-            await self.journal.emit(ctx, Event(kind, {**fields, **payload}, layer='dispatch',
-                                               work_id=work_id, call_ref=call_ref))
+            try:
+                await self.journal.emit(ctx, Event(kind, {**fields, **payload}, layer='dispatch',
+                                                   work_id=work_id, call_ref=call_ref))
+            except StoreUnavailable as exc:
+                # A parallel caller can already have returned a different branch's error.
+                self._unreported_writes.add(work_id)
+                raise DispatchStoreUnavailable(work_id) from exc
 
         arrived = perf_counter_ns()
         if self._active < self.limits.io_active_limit:
@@ -120,8 +132,10 @@ class IODispatch:
             finally:
                 retrieved = perf_counter_ns()
                 self._release()
-                await emit('work.finished', status=status, queue_ns=admitted - arrived,
-                           dispatch_ns=retrieved - admitted, execution_ns=execution_ns)
+                # Only the journal obligation outlives cancellation, not a native operation.
+                finish = emit('work.finished', status=status, queue_ns=admitted - arrived,
+                              dispatch_ns=retrieved - admitted, execution_ns=execution_ns)
+                await asyncio.shield(self.start_tracked(finish))
 
         if not blocking:
             return await execute()
@@ -140,8 +154,13 @@ class IODispatch:
         if not task.cancelled():
             task.exception()  # Also observe results when the original caller has gone.
 
+    def write_error_reported(self, work_id: str):
+        self._unreported_writes.discard(work_id)
+
     async def close(self):
         # A surviving branch can schedule its next leaf (or another branch) while draining.
         while self._inflight:
             await asyncio.wait(tuple(self._inflight))
         self._pool.shutdown()
+        if self._unreported_writes:
+            raise StoreUnavailable()

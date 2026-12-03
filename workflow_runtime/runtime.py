@@ -10,7 +10,7 @@ from .bindings import BindingError, declared_output
 from .compiler import GraphContext, compile_workflow
 from .contracts import StoreUnavailable, TaskHandle, TaskRecord, WorkflowError
 from .definition import RuntimePolicies, WorkflowDefinition, encode_json, prepare_inputs
-from .dispatch import IODispatch, ResourceBusy, RuntimeLimits
+from .dispatch import DispatchStoreUnavailable, IODispatch, ResourceBusy, RuntimeLimits
 from .host import open_host_store
 from .journal import Journal, RunContext
 from .lifecycle import Lifecycle
@@ -37,7 +37,7 @@ class WorkflowRuntime(WorkflowReader):
             load_node_definitions(definition, policies)  # reject invalid registrations before opening for submission
             self._topics[definition.topic] = definition, graph
         self._pending: dict[str, asyncio.Task] = {}
-        self._uncommitted: set[str] = set()
+        self._uncommitted: dict[str, str | None] = {}
         self._admissions: set[asyncio.Task] = set()
         self._closed = False
         self.io = IODispatch(limits, self.journal) if limits is not None else None
@@ -78,8 +78,9 @@ class WorkflowRuntime(WorkflowReader):
 
     def _finished(self, task_id, job):
         self._pending.pop(task_id)
-        if job.exception() is not None:
-            self._uncommitted.add(task_id)
+        error = job.exception()
+        if error is not None:
+            self._uncommitted[task_id] = error.work_id if isinstance(error, DispatchStoreUnavailable) else None
 
     async def _execute(self, ctx, definition, graph, agents, inputs, workspace):
         async def run_node(spec, prepare_input, parents):
@@ -120,8 +121,15 @@ class WorkflowRuntime(WorkflowReader):
     async def wait(self, task_id: str) -> TaskRecord:
         job = self._pending.get(task_id)
         if job is not None:
-            await asyncio.shield(job)
+            try:
+                await asyncio.shield(job)
+            except DispatchStoreUnavailable as exc:
+                self.io.write_error_reported(exc.work_id)
+                raise
         if task_id in self._uncommitted:
+            work_id = self._uncommitted[task_id]
+            if work_id is not None:
+                self.io.write_error_reported(work_id)
             raise StoreUnavailable()
         return await self.get(task_id)
 
