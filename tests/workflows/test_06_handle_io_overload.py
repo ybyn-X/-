@@ -11,7 +11,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_core.tools import tool
 
-from examples.io_overload import demo_case
+from examples.io_overload import ScriptedModel, demo_case
 from examples.single_node_workflow import echo_definition
 from workflow_runtime import RuntimeLimits, RuntimePolicies, open_reader, open_runtime
 from workflow_runtime import dispatch
@@ -269,7 +269,8 @@ def test_thread_entry_excludes_executor_handoff_and_failure_returns_slot(monkeyp
 @pytest.mark.parametrize(('stage', 'model_retries'), [('model', 0), ('model', 1), ('tool', 0)])
 def test_retry_middleware_cannot_convert_admission_denial(tmp_path, stage, model_retries):
     (tmp_path / 'defaults.toml').write_text(
-        '[[middleware]]\nref="langchain.agents.middleware:ModelRetryMiddleware"\nmax_retries=0\n'
+        '[[middleware]]\nref="langchain.agents.middleware:ModelRetryMiddleware"\n'
+        f'max_retries={model_retries}\ninitial_delay=0\n'
         '[[middleware]]\nref="langchain.agents.middleware:ToolRetryMiddleware"\nmax_retries=1\ninitial_delay=0\n',
         encoding='utf-8')
 
@@ -288,7 +289,7 @@ def test_retry_middleware_cannot_convert_admission_denial(tmp_path, stage, model
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('binding', ['lambda', 'default_ainvoke'])
+@pytest.mark.parametrize('binding', ['lambda', 'default_ainvoke', 'sequence'])
 def test_cancel_sync_runnable_binding_keeps_slot_until_worker_returns(binding):
     entered, release = threading.Event(), threading.Event()
     entries = []
@@ -301,7 +302,12 @@ def test_cancel_sync_runnable_binding_keeps_slot_until_worker_returns(binding):
                 def invoke(self, input, config=None, **kwargs):
                     return invoke_model(input, config, **kwargs)
 
-            client = RunnableLambda(invoke_model) if binding == 'lambda' else SyncRunnable()
+            if binding == 'sequence':
+                client = RunnableLambda(lambda messages: messages) | RunnableLambda(invoke_model)
+            elif binding == 'lambda':
+                client = RunnableLambda(invoke_model)
+            else:
+                client = SyncRunnable()
             return client.with_config(tags=['bound-client'])
 
         def _generate(self, messages, **kwargs):
@@ -341,3 +347,12 @@ def test_cancel_sync_runnable_binding_keeps_slot_until_worker_returns(binding):
             release.set()
             await io.close()
     asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_sequence_with_native_async_model_keeps_host_loop(tmp_path, monkeypatch):
+    def bind_tools(self, tools, **kwargs):
+        return RunnableLambda(lambda messages: messages) | self
+
+    # ScriptedModel checks the loop at _agenerate entry and refuses sync calls.
+    monkeypatch.setattr(ScriptedModel, 'bind_tools', bind_tools)
+    asyncio.run(demo_case(tmp_path, 'model'))
