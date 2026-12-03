@@ -306,6 +306,28 @@ def test_native_validation_handler_receives_exception_and_keeps_its_feedback(tmp
     assert requests[1][-1].content == delivered.payload['text'] == 'supply a number'
 
 
+@pytest.mark.parametrize('include_credential', [False, True], ids=['schema-field', 'redacted-crop'])
+def test_fixed_validation_guidance_matches_delivered_input(tmp_path, monkeypatch, include_credential):
+    literal = 'Supply an integer for quantity.'
+    if include_credential:
+        literal += f'\napi_key={CREDENTIAL}\nUse digits.\nThis fourth line is not delivered.'
+    monkeypatch.setattr(require_number, 'handle_validation_error', literal)
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, ['validation'], sensitive_values=()))
+    assert record.status == 'succeeded'
+    delivered = [(i, msg) for i, batch in enumerate(requests, 1) for msg in batch if isinstance(msg, ToolMessage)]
+    assert [(i, msg.tool_call_id) for i, msg in delivered] == [(2, 'call-1')]
+    client_text = delivered[0][1].content
+    actual_matches_crop = client_text == '\n'.join(literal.splitlines()[:3])
+    assert actual_matches_crop
+    expected = client_text.replace(CREDENTIAL, '[REDACTED]')
+    matches = []
+    for view in (program, model):
+        feedback = [e for e in view if e.kind == 'model.feedback']
+        assert [(e.round_id, e.call_ref, e.node_run_id) for e in feedback] == [(2, 'call-1', record.nodes[0].node_run_id)]
+        matches.append(feedback[0].payload == {'phase': 'input', 'text': expected})
+    assert matches == [True, True]
+
+
 def test_native_validation_error_persists_only_safe_structure(tmp_path):
     (record, program, model, requests), = asyncio.run(run_cases(tmp_path, ['private-validation'], sensitive_values=()))
     assert record.status == 'succeeded'

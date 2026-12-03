@@ -158,7 +158,7 @@ class HandledToolErrors(AgentMiddleware):
                 return convert(error, flag=policy)
             self.evidence.restrict_validation_feedback(conversion.call_ref)
             guidance = convert(error, flag=policy)
-            self.evidence.check_validation_guidance(conversion, error, guidance)
+            self.evidence.check_validation_guidance(conversion, error, guidance, policy)
             return guidance
         return before_conversion
 
@@ -206,13 +206,19 @@ class NodeEvidence(AsyncCallbackHandler):
     def restrict_validation_feedback(self, ref: str):
         self._validation_guidance[ref] = None
 
-    def check_validation_guidance(self, conversion: ToolConversion, error, guidance):
+    def check_validation_guidance(self, conversion: ToolConversion, error, guidance, policy):
         try:
-            if type(guidance) is not str or _mentions_validation_data(guidance, conversion.args):
+            if type(guidance) is not str:
                 return
-            issues = error.errors(include_url=False) if isinstance(error, ValidationError) else error.errors()
-            if any(_mentions_validation_data(guidance, value) for issue in issues for value in issue.values()):
-                return
+            # A configured string is returned verbatim. Only dynamic results
+            # need checking for text derived from this failed invocation.
+            fixed_literal = type(policy) is str and guidance is policy
+            if not fixed_literal:
+                if _mentions_validation_data(guidance, conversion.args):
+                    return
+                issues = error.errors(include_url=False) if isinstance(error, ValidationError) else error.errors()
+                if any(_mentions_validation_data(guidance, value) for issue in issues for value in issue.values()):
+                    return
             self._validation_guidance[conversion.call_ref] = self.redactor.text(guidance)
         except Exception:
             # A custom validator's context need not be inspectable. Leave the call
