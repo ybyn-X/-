@@ -10,7 +10,8 @@ from langchain_core.runnables import (
 )
 from langchain_core.tools import BaseTool, StructuredTool, Tool
 
-from .dispatch import IODispatch
+from .cpu_tools import CPUKernelTool
+from .dispatch import CPUDispatch, IODispatch
 from .journal import RunContext
 
 
@@ -73,7 +74,8 @@ class _AdmittedClientStep(_AsyncClientInvocation):
 
 class IOMiddleware(AgentMiddleware):
     def __init__(self, io: IODispatch, context: RunContext, project_call_ref,
-                 observe_model: Callable[[BaseChatModel], AbstractContextManager[None]]):
+                 observe_model: Callable[[BaseChatModel], AbstractContextManager[None]], cpu: CPUDispatch | None = None):
+        self.cpu = cpu
         self.io = io
         self.context = context
         self.project_call_ref = project_call_ref
@@ -111,9 +113,17 @@ class IOMiddleware(AgentMiddleware):
         tool = request.tool
         if tool is None:
             return await handler(request)
+        ref = self.project_call_ref(request.tool_call['id'])
+        if isinstance(tool, CPUKernelTool):
+            if self.cpu is None:
+                raise RuntimeError('CPU tools require a workflow host with RuntimeLimits')
+
+            async def compute(arguments):
+                return await self.cpu.run(self.context, ref, tool, arguments)
+
+            return await handler(request.override(tool=tool.model_copy(update={'coroutine': compute})))
         blocking = _sync_tool(tool)
         call = tool.invoke if blocking else tool.ainvoke
-        ref = self.project_call_ref(request.tool_call['id'])
 
         async def invoke(*args, **kwargs):
             return await self.io.run(self.context, 'tool', partial(call, *args, **kwargs), blocking=blocking, call_ref=ref)
