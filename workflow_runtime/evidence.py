@@ -29,12 +29,16 @@ from .journal import Event, Journal, RunContext
 # textual feedback. Keep the surrounding text (and line boundaries) intact.
 # For a header, the scheme and all of its parameters are a single value, not
 # whitespace-delimited credentials. For a quoted field stop at its closing quote.
+# Only a JSON string field may span lines between its key, colon and quoted value.
+_JSON_STRING_SEPARATOR = r'"[ \t\r\n]*:[ \t\r\n]*(?=")'
 _AUTHORIZATION = re.compile(
-    r'''(?ix)(\bauthorization\b["']?[ \t]*[:=][ \t]*)'''
+    rf'''(?ix)(\bauthorization\b(?:{_JSON_STRING_SEPARATOR}|["']?[ \t]*[:=][ \t]*))'''
     r'''(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]*)''')
+_CREDENTIAL_NAME = r'(?:[\w-]*api[_-]?key|[\w-]*token|[\w-]*password|[\w-]*secret)'
+_CREDENTIAL_KEY = re.compile(rf'(?i)\b(?:authorization|{_CREDENTIAL_NAME})\Z')
 _CREDENTIAL = re.compile(
-    r'''(?ix)(\b(?:[\w-]*api[_-]?key|[\w-]*token|[\w-]*password|[\w-]*secret)\b'''
-    r'''["']?[^\S\r\n]*[:=][^\S\r\n]*(?:(?:bearer|basic)[^\S\r\n]+)?)'''
+    rf'''(?ix)(\b{_CREDENTIAL_NAME}\b'''
+    rf'''(?:{_JSON_STRING_SEPARATOR}|["']?[^\S\r\n]*[:=][^\S\r\n]*)(?:(?:bearer|basic)[^\S\r\n]+)?)'''
     r'''(\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)''')
 _BEARER = re.compile(r'(?i)(\bbearer[ \t]+)[\w.~+/=-]+')
 _BUILTIN_VALIDATION_CODES = frozenset(get_args(ErrorType))
@@ -60,6 +64,10 @@ def _text_parts(message: BaseMessage) -> Iterator[str]:
 @dataclass(frozen=True, repr=False)
 class EvidenceRedactor:
     sensitive_values: tuple[str, ...]
+
+    @staticmethod
+    def is_credential_key(key: str) -> bool:
+        return _CREDENTIAL_KEY.search(key) is not None
 
     def text(self, text: str) -> str:
         def mask(match: re.Match) -> str:

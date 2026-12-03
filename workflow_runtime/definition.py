@@ -1,5 +1,5 @@
 """Trusted Python declarations for workflow topics and their static graphs."""
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 
-from .contracts import WorkflowError
+from .contracts import TaskRecord, WorkflowError
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,7 @@ class WorkflowDefinition:
     final_output: Callable[[dict[str, dict]], Any]
     requires_workspace: bool = False
     edges: tuple[EdgeSpec, ...] = ()
+    evaluator: Callable[[TaskRecord], Awaitable[str]] | None = None
 
 
 @dataclass(frozen=True)

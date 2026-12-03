@@ -174,3 +174,9 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 对于 LangChain 的 `RunnableBinding`、`RunnableSequence` 和 `RunnableParallel` 标准委托路径，容器本身不占名额。每个实际执行的子步骤独立准入、计时；一个模型绑定调用因此可能对应多个 `work_id`。`client_step` 是组合中的子步骤位置（从零开始；并行分支按声明顺序），不保存绑定参数。区分仍在执行的工作时，按 `work_id` 对照准入和完成事件。
 
 运行 `python -m examples.io_overload`，在不使用 API 密钥的情况下分别观察异步模型和阻塞读工具的 A 执行、B 等待、C 原任务繁忙；释放 A 后 B 才进入。
+
+### 可选终点评估
+
+主题可在 `WorkflowDefinition(evaluator=...)` 注册 `async def evaluate(record: TaskRecord) -> str`。插件收到已提交的执行终态快照，可读取 `record.result`、`record.failure` 和 `record.nodes` 中已有的声明产物。返回值是一条可公开的文本回执；写入 `evaluation_receipt` 前会按凭据标签和 `RuntimePolicies.sensitive_values` 脱敏。独立的 JSON 和夹在文字中的 JSON 使用同一规则：凭据字段的整个值被遮盖，邻近的公开字段仍可读。遇到凭据标签但无法确定值的结束位置时，从该值起遮盖不明确的后文。
+
+未配置时 `evaluation_status` 是 `not_configured`。配置后，执行期间为 `waiting`；赢得终态事务的收尾方提交 `pending` 后才调用插件。`get` 此时已能读到执行结果，`wait` 等到回执（`succeeded`）或错误（`error`）。抛错或返回非字符串只写程序事件 `evaluation.error`（`code=EVALUATION_FAILED`），不泄露原异常、不重跑节点。新宿主把旧的未完成评估标为 `interrupted`，不补调、不虚构回执。运行 `python -m examples.terminal_evaluation` 可离线观察正常收尾、错误和崩溃接管。
