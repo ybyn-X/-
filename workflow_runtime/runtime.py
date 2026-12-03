@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from .agent_binding import invoke_agent, needs_workspace
+from .agent_binding import invoke_agent, load_node_definitions, needs_workspace
 from .compiler import GraphContext, compile_workflow
 from .contracts import StoreUnavailable, TaskHandle, TaskRecord, WorkflowError
 from .definition import RuntimePolicies, WorkflowDefinition, encode_json, prepare_inputs
@@ -31,8 +31,8 @@ class WorkflowRuntime(WorkflowReader):
             if definition.topic in self._topics:
                 raise ValueError(f'duplicate topic: {definition.topic}')
             graph = compile_workflow(definition)
-            required = [needs_workspace(node.agent_name, policies) for node in definition.nodes]
-            self._topics[definition.topic] = definition, graph, definition.requires_workspace or any(required)
+            load_node_definitions(definition, policies)  # reject invalid registrations before opening for submission
+            self._topics[definition.topic] = definition, graph
         self._pending: dict[str, asyncio.Task] = {}
         self._uncommitted: set[str] = set()
         self._admissions: set[asyncio.Task] = set()
@@ -43,8 +43,10 @@ class WorkflowRuntime(WorkflowReader):
             raise WorkflowError('RUNTIME_CLOSED')
         if topic not in self._topics:
             raise WorkflowError('UNKNOWN_TOPIC')
-        definition, graph, required = self._topics[topic]
+        definition, graph = self._topics[topic]
         inputs = prepare_inputs(definition, inputs)
+        agents = load_node_definitions(definition, self.policies)
+        required = definition.requires_workspace or any(needs_workspace(agent) for agent in agents.values())
         workspace = None
         try:
             if workspace_root is not None:
@@ -59,7 +61,7 @@ class WorkflowRuntime(WorkflowReader):
         async def admit():
             ctx = RunContext(uuid4().hex)
             await self.lifecycle.accept(ctx, topic)
-            job = asyncio.create_task(self._execute(ctx, definition, graph, inputs, workspace))
+            job = asyncio.create_task(self._execute(ctx, definition, graph, agents, inputs, workspace))
             self._pending[ctx.task_id] = job
             job.add_done_callback(lambda completed: self._finished(ctx.task_id, completed))
             return TaskHandle(ctx.task_id, topic)
@@ -75,12 +77,13 @@ class WorkflowRuntime(WorkflowReader):
         if job.exception() is not None:
             self._uncommitted.add(task_id)
 
-    async def _execute(self, ctx, definition, graph, inputs, workspace):
+    async def _execute(self, ctx, definition, graph, agents, inputs, workspace):
         async def run_node(spec, bound, parents):
             node = RunContext(ctx.task_id, uuid4().hex, spec.node_key)
             await self.lifecycle.start_node(node, parents)
             try:
-                state = await invoke_agent(spec, spec.input_adapter(bound), node, self.journal, self.policies, workspace)
+                state = await invoke_agent(agents[spec.node_key], spec.input_adapter(bound), node,
+                                           self.journal, self.policies, workspace)
                 output = spec.output_adapter(state)
                 if not isinstance(output, dict):
                     raise ValueError('node output must be a JSON object')

@@ -185,3 +185,45 @@ def test_refused_success_commit_readers_see_previous_state_and_events(tmp_path, 
             assert await reader.events(handle.task_id, view='program') == events
 
     asyncio.run(scenario())
+
+
+def test_workspace_admission_and_assembly_use_same_toml(tmp_path, single_topic):
+    from examples.single_node_workflow import GatedEchoModel
+
+    definition, policies, gate = single_topic
+    config_dir = tmp_path / 'config'
+    data_dir = tmp_path / 'data'
+    agent_dir = config_dir / 'agents' / 'shipping'
+    agent_dir.mkdir(parents=True)
+    (agent_dir / 'SOUL.md').write_text('Echo the input.', encoding='utf-8')
+    path = agent_dir / 'config.toml'
+    tool_free = '[model]\nref = "examples.single_node_workflow:GatedEchoModel"\n[tools]\n'
+    path.write_text(tool_free, encoding='utf-8')
+    observed = []
+
+    class ObservedModel(GatedEchoModel):
+        def bind_tools(self, tools, **kwargs):
+            observed.append([tool.name for tool in tools])
+            return super().bind_tools(tools, **kwargs)
+
+    def model_factory(name):
+        # After admission, before the Agent builds: a fresh TOML read would lose the tool.
+        path.write_text(tool_free, encoding='utf-8')
+        return ObservedModel(gate=gate)
+
+    policies = replace(policies, config_dir=config_dir, model_factory=model_factory)
+
+    async def scenario():
+        async with open_runtime([definition], data_dir, policies=policies) as runtime:
+            gate.release.set()
+            path.write_text(tool_free + 'read_file = "tools.filesystem:read_file"\n', encoding='utf-8')
+            with pytest.raises(WorkflowError, match='INVALID_WORKSPACE'):
+                await runtime.submit('echo', {'text': 'reject'})
+            with closing(sqlite3.connect(data_dir / DATABASE)) as db:
+                assert db.execute('SELECT COUNT(*) FROM tasks').fetchone() == (0,)
+                assert db.execute('SELECT COUNT(*) FROM events').fetchone() == (0,)
+            handle = await runtime.submit('echo', {'text': 'accepted'}, workspace_root=tmp_path)
+            assert (await runtime.wait(handle.task_id)).result == {'answer': 'accepted'}
+            assert observed == [['read_file']]
+
+    asyncio.run(scenario())

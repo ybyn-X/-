@@ -63,7 +63,7 @@ class AgentFactory:
     def create(self, agent_name: str, *, model_name: Any = None) -> Agent:
         """按名称读取配置并组装 Agent。"""
         definition = load_definition(self._config_dir, agent_name)
-        return self._assemble(definition, model_name)
+        return self.create_from_definition(definition, model_name=model_name)
 
     @classmethod
     def create_by_name(
@@ -77,7 +77,9 @@ class AgentFactory:
         """读取 config/agents/<name>/config.toml 和 SOUL.md 并组装 Agent。"""
         return cls(config_dir=config_dir, builder=builder).create(agent_name, model_name=model_name)
 
-    def _assemble(self, definition: AgentDefinition, model: Any) -> Agent:
+    def create_from_definition(self, definition: AgentDefinition, *, model_name: Any = None) -> Agent:
+        """Assemble fresh components from a previously loaded TOML definition."""
+        model = model_name
         with _assembly_stage(definition.name, "model configuration"):
             if model is None:
                 model = construct(definition.model, BaseChatModel)
