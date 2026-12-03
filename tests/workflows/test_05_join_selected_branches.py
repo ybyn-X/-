@@ -93,3 +93,36 @@ def test_sibling_output_is_not_a_static_ancestor(tmp_path):
                 pytest.fail('accepted a cross-branch reference')
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('condition', 'reason_code'), [
+    (lambda output: output['private-predicate-detail'], 'CONDITION_RAISED'),
+    (lambda output: RouteDecision('invalid', 'private-predicate-detail'), 'INVALID_DECISION'),
+], ids=['raising-condition', 'invalid-decision'])
+def test_failed_route_identifies_edge_without_exposing_predicate_details(tmp_path, condition, reason_code):
+    definition = selected_branches()
+    edge, *rest = definition.edges
+    definition = replace(definition, edges=(replace(edge, condition=condition), *rest))
+
+    async def scenario():
+        barrier = BranchBarrier()
+        policies = RuntimePolicies(model_factory=lambda name: BranchModel(barrier=barrier))
+        async with open_runtime([definition], tmp_path, policies=policies) as runtime:
+            handle = await runtime.submit('fork', {'mode': 'left'})
+            await runtime.wait(handle.task_id)
+        async with open_reader(tmp_path) as reader:
+            record = await reader.get(handle.task_id)
+            events = (await reader.events(handle.task_id, view='program')).events
+            model_events = (await reader.events(handle.task_id, view='model')).events
+        assert record.status == 'failed' and barrier.calls == {'route': 1}
+        source, = record.nodes
+        assert source.node_key == edge.source and source.status == 'succeeded'
+        errors = [e for e in events if e.kind == 'workflow.edge_error']
+        assert len(errors) == 1
+        error, = errors
+        assert error.source == 'program' and error.layer == 'workflow' and error not in model_events
+        assert error.task_id == handle.task_id and error.node_run_id == source.node_run_id
+        assert error.payload == {'source': edge.source, 'target': edge.target, 'reason_code': reason_code}
+        assert 'private-predicate-detail' not in repr((record, events, model_events))
+
+    asyncio.run(scenario())

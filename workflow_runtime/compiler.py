@@ -32,6 +32,7 @@ class GraphState(TypedDict, total=False):
 class GraphContext:
     run_node: Callable[[NodeSpec, Callable[[], dict], list[str], bool], Awaitable[tuple[str, dict]]]
     record_edge: Callable[[str, EdgeSpec, RouteDecision], Awaitable[None]]
+    record_edge_error: Callable[[str, EdgeSpec, str], Awaitable[None]]
 
 
 def _topology(definition: WorkflowDefinition):
@@ -105,10 +106,15 @@ def _step(node: NodeSpec, parents: dict[str, list[str]], outgoing: list[EdgeSpec
         )
         targets = []
         for edge in outgoing:
-            decision = (edge.condition(deepcopy(output)) if edge.condition is not None
-                        else RouteDecision(True, 'unconditional'))
+            try:
+                decision = (edge.condition(deepcopy(output)) if edge.condition is not None
+                            else RouteDecision(True, 'unconditional'))
+            except Exception:
+                await runtime.context.record_edge_error(run_id, edge, 'CONDITION_RAISED')
+                raise ValueError(f'{edge.source} -> {edge.target}: condition failed') from None
             if (not isinstance(decision, RouteDecision) or type(decision.selected) is not bool
                     or not isinstance(decision.basis, str)):
+                await runtime.context.record_edge_error(run_id, edge, 'INVALID_DECISION')
                 raise ValueError(f'{edge.source} -> {edge.target}: expected a RouteDecision')
             await runtime.context.record_edge(run_id, edge, decision)
             if decision.selected:

@@ -108,9 +108,14 @@ class WorkflowRuntime(WorkflowReader):
                 'basis': redactor.text(decision.basis)[:256],
             }))
 
+        async def record_edge_error(run_id, edge, reason_code):
+            await self.journal.emit(RunContext(ctx.task_id, run_id, edge.source), Event('workflow.edge_error', {
+                'source': edge.source, 'target': edge.target, 'reason_code': reason_code,
+            }))
+
         await self.lifecycle.start_task(ctx)
         try:
-            state = await graph.ainvoke({'inputs': inputs}, context=GraphContext(run_node, record_edge))
+            state = await graph.ainvoke({'inputs': inputs}, context=GraphContext(run_node, record_edge, record_edge_error))
             result = definition.final_output({key: node.output for key, node in state['completed'].items()})
             encode_json(result)
         except StoreUnavailable:
