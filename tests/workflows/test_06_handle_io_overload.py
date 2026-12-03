@@ -871,7 +871,7 @@ def test_cancelling_native_caller_cannot_cancel_queued_finish_transaction(tmp_pa
             task = RunContext(ctx.task_id)
             await lifecycle.accept(task, 'offline')
             await lifecycle.start_task(task)
-            await lifecycle.start_node(ctx, [])
+            await lifecycle.start_node(ctx, [], is_join=False)
             io = IODispatch(RuntimeLimits(1, 0), journal)
             caller = asyncio.create_task(io.run(ctx, 'tool', native, blocking=False, call_ref='A'))
             await asyncio.wait_for(entered.wait(), 5)
