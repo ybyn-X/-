@@ -157,4 +157,12 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 - 在同一任务内按 `(node_run_id, call_ref)` 对照两个视图：`program` 中的 `tool.result` 描述工具返回的性质或规模，`model` 中的 `model.feedback` 记录每个 `round_id` 实际进入聊天客户端的文本工具反馈。反馈事件在两种视图中有相同的 `seq`；程序专属的 `tool.error` 不等于模型收到错误。
 - 命中模型缓存的请求不会产生投递证据。实际生成结束或报错后，同一轮的文本反馈在一个事务中落库；读取器不会看到只提交一半的输入。
 - `model.plan`（显式 `Plan:` / `计划：` 或 `write_todos`）和 `model.tool_choice` 是该轮输出。采集器不查询隐藏推理、工具附件或完整状态，不二次裁剪已投递反馈。凭据键值和 Bearer 标记会脱敏；对没有标签的敏感字符串，宿主可在 `RuntimePolicies(sensitive_values=(... ,))` 指定需要从证据中遮盖的字面值。
-- 工作流支持单节点或按声明绑定产物的顺序链，不提供资源限流。不支持的库版本返回 `UNSUPPORTED_STORE_VERSION`，不会自动降级或重建。
+- 工作流支持单节点或按声明绑定产物的顺序链。不支持的库版本返回 `UNSUPPORTED_STORE_VERSION`，不会自动降级或重建。
+
+### 有界 I/O
+
+`open_runtime(..., limits=RuntimeLimits(io_active_limit=1, io_queue_limit=1))` 为同一宿主的模型和工具调用合用一个执行位和一个 FIFO 等待位。等待位为零时不等待；未传 `limits` 保留原调用行为。已受理的任务遇到满载时，按原 `task_id` 可读到 `failed` 和 `failure.code == "RESOURCE_BUSY"`，其中 `stage`、`resource`、`work_id` 可定位具体的被拒工作。
+
+程序视图中按 `work_id` 对照 `work.queued`（若曾等待）、`work.admitted`、`work.finished` 或 `work.rejected`。`queue_ns` 是入队至取得名额，`dispatch_ns` 是取得名额至宿主收回结果，`execution_ns` 在实际调用客户端或工具入口测量，不是服务商端的推理时间。原生异步调用在事件循环上执行，标准同步回退走共享线程池。SQLite 的写线程不参与这组名额。
+
+运行 `python -m examples.io_overload`，在不使用 API 密钥的情况下分别观察异步模型和阻塞读工具的 A 执行、B 等待、C 原任务繁忙；释放 A 后 B 才进入。

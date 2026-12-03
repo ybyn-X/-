@@ -1,0 +1,131 @@
+"""Host-loop FIFO admission, before submission to the shared blocking I/O pool."""
+import asyncio
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass
+from time import perf_counter_ns
+from uuid import uuid4
+
+from .contracts import WorkflowError
+from .journal import Event, Journal, RunContext
+
+
+@dataclass(frozen=True)
+class RuntimeLimits:
+    io_active_limit: int
+    io_queue_limit: int
+
+    def __post_init__(self):
+        for name, minimum in [('io_active_limit', 1), ('io_queue_limit', 0)]:
+            value = getattr(self, name)
+            if type(value) is not int or value < minimum:
+                raise ValueError(f'{name} must be an integer >= {minimum}')
+
+
+class ResourceBusy(WorkflowError):
+    def __init__(self, details: dict):
+        super().__init__('RESOURCE_BUSY')
+        self.details = details
+
+
+class IODispatch:
+    def __init__(self, limits: RuntimeLimits, journal: Journal):
+        self.limits = limits
+        self.journal = journal
+        self._pool = ThreadPoolExecutor(max_workers=limits.io_active_limit, thread_name_prefix='workflow-io')
+        self._active = 0
+        self._waiters: deque[asyncio.Future[int]] = deque()
+        self._collectors: set[asyncio.Task] = set()
+
+    def _release(self):
+        if self._waiters:
+            # Transfer the reservation itself; a new arrival cannot jump this waiter.
+            self._waiters.popleft().set_result(perf_counter_ns())
+        else:
+            self._active -= 1
+
+    async def run(self, ctx: RunContext, stage: str, operation: Callable, *, blocking: bool, call_ref=None):
+        work_id = uuid4().hex
+        fields = {'resource': 'io', 'stage': stage, 'mode': 'thread' if blocking else 'async'}
+
+        async def emit(kind, **payload):
+            await self.journal.emit(ctx, Event(kind, {**fields, **payload}, layer='dispatch',
+                                               work_id=work_id, call_ref=call_ref))
+
+        arrived = perf_counter_ns()
+        if self._active < self.limits.io_active_limit:
+            self._active += 1
+            admitted = arrived
+        elif len(self._waiters) < self.limits.io_queue_limit:
+            waiter = asyncio.get_running_loop().create_future()
+            self._waiters.append(waiter)
+            try:
+                await emit('work.queued')
+                admitted = await asyncio.shield(waiter)
+            except BaseException:
+                if waiter.done():
+                    self._release()  # Cancel raced with a handoff.
+                else:
+                    self._waiters.remove(waiter)
+                raise
+        else:
+            reason = {'reason': 'queue_full', 'active_limit': self.limits.io_active_limit,
+                      'queue_limit': self.limits.io_queue_limit}
+            await emit('work.rejected', code='RESOURCE_BUSY', **reason)
+            raise ResourceBusy({**fields, **reason, 'work_id': work_id})
+
+        try:
+            await emit('work.admitted', queue_ns=admitted - arrived)
+        except BaseException:
+            self._release()
+            raise
+
+        execution_ns = None
+
+        def in_thread():
+            nonlocal execution_ns
+            started = perf_counter_ns()
+            try:
+                return operation()
+            finally:
+                execution_ns = perf_counter_ns() - started
+
+        async def execute():
+            nonlocal execution_ns
+            status = 'failed'
+            try:
+                if blocking:
+                    result = await asyncio.get_running_loop().run_in_executor(self._pool, copy_context().run, in_thread)
+                else:
+                    started = perf_counter_ns()
+                    try:
+                        result = await operation()
+                    finally:
+                        execution_ns = perf_counter_ns() - started
+                status = 'succeeded'
+                return result
+            finally:
+                retrieved = perf_counter_ns()
+                self._release()
+                await emit('work.finished', status=status, queue_ns=admitted - arrived,
+                           dispatch_ns=retrieved - admitted, execution_ns=execution_ns)
+
+        if not blocking:
+            return await execute()
+        # A thread cannot be stopped by cancelling its asyncio caller. The collector
+        # owns the slot and the final timing record until the real result arrives.
+        collector = asyncio.create_task(execute())
+        self._collectors.add(collector)
+        collector.add_done_callback(self._collected)
+        return await asyncio.shield(collector)
+
+    def _collected(self, collector):
+        self._collectors.discard(collector)
+        if not collector.cancelled():
+            collector.exception()  # Observe errors even when its caller stopped waiting.
+
+    async def close(self):
+        await asyncio.gather(*self._collectors, return_exceptions=True)
+        self._pool.shutdown()
