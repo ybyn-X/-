@@ -193,6 +193,40 @@ def test_enclosing_receipt_encoding_precedes_value_projection(tmp_path, single_t
     asyncio.run(scenario())
 
 
+def test_public_artifact_sibling_preserved_in_durable_receipt(tmp_path, single_topic):
+    topic, policies, gate = single_topic
+    assert not policies.sensitive_values
+    gate.release.set()
+    artifact = r'\\public-host\public-share\output.json'
+    canary = 'private-test-fragment'
+
+    async def evaluate(record):
+        return json.dumps({'token': [canary], 'artifact': artifact, 'indexed': artifact + ' [1, 2]',
+                           'literal_escape': artifact + r'\u0061',
+                           'ambiguous': artifact + r' {\"token\":[' + canary,
+                           'labelled': r'\\public-host\token=' + canary,
+                           'mixed': r'\\public-host\token=' + canary + ' ' + json.dumps('{"token":[8]}')[1:-1],
+                           'encoded': json.dumps('token\n:\n["' + canary + '"]')[1:-1],
+                           'duplicate': '{"x":{"token":"' + canary + '"},"x":31}'})
+
+    async def scenario():
+        async with open_runtime([replace(topic, evaluator=evaluate)], tmp_path, policies=policies) as runtime:
+            handle = await runtime.submit('echo', {'text': 'answer'})
+            completed = await runtime.wait(handle.task_id)
+        async with open_reader(tmp_path) as reader:
+            saved = await reader.get(handle.task_id)
+            assert saved == completed and saved.status == saved.evaluation_status == 'succeeded'
+            fields = json.loads(saved.evaluation_receipt)
+            assert fields['token'] == '[REDACTED]' and canary not in saved.evaluation_receipt
+            assert fields['artifact'] == artifact
+            assert fields['indexed'] == artifact + ' [1, 2]'
+            assert fields['literal_escape'] == artifact + r'\u0061'
+            assert all('[REDACTED]' in fields[key] for key in ('ambiguous', 'labelled', 'mixed', 'encoded'))
+            assert json.loads(fields['duplicate']) == {'x': 31}
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('mode', ['throw', 'invalid_receipt'])
 def test_plugin_errors_preserve_execution_and_do_not_log_private_details(tmp_path, single_topic, mode):
     plain, policies, gate = single_topic
