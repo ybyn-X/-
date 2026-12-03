@@ -1,0 +1,14 @@
+[model]
+ref = "examples.release_topic:ReportModel"
+
+[tools]
+confirm = "examples.release_topic:confirm"
+write = "tools.filesystem:write_file"
+
+[tools.digest]
+kind = "factory"
+ref = "workflow_runtime.cpu_tools:cpu_tool"
+kernel = "examples.release_topic:digest"
+
+[[middleware]]
+ref = "middleware.tool_errors:ToolErrorMiddleware"
