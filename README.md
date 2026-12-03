@@ -153,4 +153,5 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 - 用 `WorkflowDefinition` 声明输入字段（键和 JSON 值类型须完全匹配）、一个 `NodeSpec` 和最终产物选择器。两个适配器分别构造 Agent 输入、提取可持久化的 JSON 对象，不会默认保存会话历史。
 - `async with open_runtime(definitions, data_dir, limits=None, policies=RuntimePolicies(...)) as runtime:` 打开宿主。`await runtime.submit(topic, inputs, workspace_root=...)` 返回 `TaskHandle`；`get` 查已提交状态，`wait` 等执行收尾。内置文件、shell 工具要求显式提供已存在的工作目录；自定义工作区工具在主题上声明 `requires_workspace=True`。
 - `async with open_reader(data_dir) as reader:` 仅提供 `get` 和 `events`。用 `page = await reader.events(task_id, view="program", after_seq=0, limit=100)` 读取程序事件，下一页传 `page.next_after_seq`。预期调用错误可检查 `WorkflowError.code`。
-- 当前最短路径只支持单节点和程序生命周期事件，请为每个运行中的宿主使用单独的数据目录；不提供资源限流、崩溃接管或自动续跑。
+- 同一本地数据目录只允许一个写宿主；竞争者收到 `STORE_IN_USE`。只读查询不抢锁、不触发恢复。正常退出会先排空已受理的工作；崩溃后，下一个取得锁的宿主将旧的 `accepted`、`running` 任务记为 `interrupted`，保留已有步骤和终态，不重跑节点。锁文件在关闭后保留，不要手工删除。
+- 当前最短路径只支持单节点和程序生命周期事件，不提供资源限流。不支持的库版本返回 `UNSUPPORTED_STORE_VERSION`，不会自动降级或重建。

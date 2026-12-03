@@ -49,10 +49,9 @@ class SQLiteStore:
             raise StoreUnavailable() from exc
 
     def _open(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._db = db = sqlite3.connect(self.path)
         version, = db.execute('PRAGMA user_version').fetchone()
-        if version not in (0, 1):
+        if version not in (0, 1) or (version == 0 and db.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone()):
             raise WorkflowError('UNSUPPORTED_STORE_VERSION')
         mode, = db.execute('PRAGMA journal_mode=WAL').fetchone()
         if mode != 'wal':
