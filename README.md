@@ -145,3 +145,12 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 运行 `python -m pytest -q`。测试验证多 Agent 加载、缺失配置诊断、规划→发现→写入→替换→回读，以及越界、覆盖保护和错误恢复。
 
 参考：[DeerFlow Agent 配置](https://github.com/bytedance/deer-flow/blob/main/backend/packages/harness/deerflow/config/agents_config.py)、[Lead Agent 组装](https://github.com/bytedance/deer-flow/blob/main/backend/packages/harness/deerflow/agents/lead_agent/agent.py)。参考的是目录与职责组织；这里不复制其大型运行体系。
+
+## 从 Python 提交单节点任务
+
+在项目根目录运行 `python -m examples.single_node_workflow`。示例使用真实的 Agent 和外层 LangGraph，只有聊天模型由本地脚本替代，不需要模型密钥。模型阻塞时，独立读取器已能查到 `task_id` 的 `running` 状态；放行后，再打开读取器可查到同一 `succeeded` 记录和 `{'answer': 'offline result'}`。
+
+- 用 `WorkflowDefinition` 声明输入字段（键和 JSON 值类型须完全匹配）、一个 `NodeSpec` 和最终产物选择器。两个适配器分别构造 Agent 输入、提取可持久化的 JSON 对象，不会默认保存会话历史。
+- `async with open_runtime(definitions, data_dir, limits=None, policies=RuntimePolicies(...)) as runtime:` 打开宿主。`await runtime.submit(topic, inputs, workspace_root=...)` 返回 `TaskHandle`；`get` 查已提交状态，`wait` 等执行收尾。内置文件、shell 工具要求显式提供已存在的工作目录；自定义工作区工具在主题上声明 `requires_workspace=True`。
+- `async with open_reader(data_dir) as reader:` 仅提供 `get` 和 `events`。用 `page = await reader.events(task_id, view="program", after_seq=0, limit=100)` 读取程序事件，下一页传 `page.next_after_seq`。预期调用错误可检查 `WorkflowError.code`。
+- 当前最短路径只支持单节点和程序生命周期事件，请为每个运行中的宿主使用单独的数据目录；不提供资源限流、崩溃接管或自动续跑。
