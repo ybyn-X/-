@@ -55,7 +55,7 @@ class Lifecycle:
             if not changed.rowcount:
                 raise _TerminalAlreadyFixed
         try:
-            await self.journal.emit(ctx, Event('task.' + status), transition=finish)
+            await self.journal.emit(ctx, Event('task.' + status, failure or {}), transition=finish)
         except _TerminalAlreadyFixed:
             return False
         return True
