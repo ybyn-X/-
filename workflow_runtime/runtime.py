@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .agent_binding import invoke_agent, load_node_definitions, needs_workspace
+from .bindings import BindingError, declared_output
 from .compiler import GraphContext, compile_workflow
 from .contracts import StoreUnavailable, TaskHandle, TaskRecord, WorkflowError
 from .definition import RuntimePolicies, WorkflowDefinition, encode_json, prepare_inputs
@@ -16,8 +17,9 @@ from .sqlite_store import WorkflowReader
 
 
 class NodeFailure(Exception):
-    def __init__(self, context):
-        self.context = context
+    def __init__(self, context, code='NODE_FAILED', **details):
+        self.failure = {'code': code, 'node_run_id': context.node_run_id, 'node_key': context.node_key, **details}
+        super().__init__(code)
 
 
 class WorkflowRuntime(WorkflowReader):
@@ -78,23 +80,24 @@ class WorkflowRuntime(WorkflowReader):
             self._uncommitted.add(task_id)
 
     async def _execute(self, ctx, definition, graph, agents, inputs, workspace):
-        async def run_node(spec, bound, parents):
+        async def run_node(spec, prepare_input, parents):
             node = RunContext(ctx.task_id, uuid4().hex, spec.node_key)
             await self.lifecycle.start_node(node, parents)
             try:
-                state = await invoke_agent(agents[spec.node_key], spec.input_adapter(bound), node,
+                state = await invoke_agent(agents[spec.node_key], prepare_input(), node,
                                            self.journal, self.policies, workspace)
-                output = spec.output_adapter(state)
-                if not isinstance(output, dict):
-                    raise ValueError('node output must be a JSON object')
+                output = declared_output(spec, state)
                 encode_json(output)
             except StoreUnavailable:
                 raise
             except Exception as exc:
                 await self.lifecycle.end_node(node, 'failed')
+                if isinstance(exc, BindingError):
+                    raise NodeFailure(node, 'BINDING_ERROR', input_name=exc.binding.name,
+                                      source_node=exc.binding.source_node, field=exc.binding.field) from exc
                 raise NodeFailure(node) from exc
             await self.lifecycle.end_node(node, 'succeeded', output)
-            return output
+            return node.node_run_id, output
 
         await self.lifecycle.start_task(ctx)
         try:
@@ -104,8 +107,7 @@ class WorkflowRuntime(WorkflowReader):
         except StoreUnavailable:
             raise
         except NodeFailure as exc:
-            await self.lifecycle.end_task(ctx, 'failed', failure={'code': 'NODE_FAILED',
-                                          'node_run_id': exc.context.node_run_id, 'node_key': exc.context.node_key})
+            await self.lifecycle.end_task(ctx, 'failed', failure=exc.failure)
         except Exception:
             await self.lifecycle.end_task(ctx, 'failed', failure={'code': 'WORKFLOW_FAILED'})
         else:
@@ -130,7 +132,7 @@ async def open_runtime(
     definitions: Iterable[WorkflowDefinition], data_dir: Path | str, limits=None, policies: RuntimePolicies | None = None,
 ) -> AsyncIterator[WorkflowRuntime]:
     if limits is not None:
-        raise ValueError('resource limits are not supported by the single-node runtime')
+        raise ValueError('resource limits are not supported')
     async with open_host_store(Path(data_dir)) as (store, epoch):
         runtime = WorkflowRuntime(definitions, data_dir, store, epoch, policies or RuntimePolicies())
         try:

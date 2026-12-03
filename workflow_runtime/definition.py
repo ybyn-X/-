@@ -1,6 +1,6 @@
-"""Trusted, single-node topic declarations."""
+"""Trusted Python declarations for workflow topics and their static chains."""
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import Any
@@ -11,11 +11,29 @@ from .contracts import WorkflowError
 
 
 @dataclass(frozen=True)
+class InputBinding:
+    """Bind one required field from task inputs (source_node=None) or an upstream output."""
+    name: str
+    field: str
+    source_node: str | None = None
+
+
+@dataclass(frozen=True)
+class EdgeSpec:
+    source: str
+    target: str
+
+
+@dataclass(frozen=True)
 class NodeSpec:
     node_key: str
     agent_name: str
     input_adapter: Callable[[dict], dict]
     output_adapter: Callable[[dict], dict]
+    input_bindings: tuple[InputBinding, ...] | None = None
+    output_fields: tuple[str, ...] | None = None
+    # A duplicate destination receives the values in binding declaration order.
+    merge_rules: Mapping[str, Callable[[tuple], Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -25,6 +43,7 @@ class WorkflowDefinition:
     nodes: tuple[NodeSpec, ...]
     final_output: Callable[[dict[str, dict]], Any]
     requires_workspace: bool = False
+    edges: tuple[EdgeSpec, ...] = ()
 
 
 @dataclass(frozen=True)
