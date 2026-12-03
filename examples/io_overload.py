@@ -132,7 +132,9 @@ async def demo_case(directory: Path, stage: str):
                 assert gate.calls == ['A']
                 for label, state in [('A', 'work.admitted'), ('B', 'work.queued')]:
                     events = (await reader.events(handles[label].task_id, view='program')).events
-                    assert [e.kind for e in events if e.layer == 'dispatch' and e.payload['stage'] == stage] == [state]
+                    work = [e for e in events if e.layer == 'dispatch' and e.payload['stage'] == stage]
+                    finished = {e.work_id for e in work if e.kind == 'work.finished'}
+                    assert [e.kind for e in work if e.work_id not in finished] == [state]
                 print(stage, 'before release: entered=A, queued=B,', third.task_id, third.failure)
             finally:
                 gate.release_tool.set()

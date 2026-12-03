@@ -5,10 +5,11 @@ from contextvars import ContextVar
 import threading
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.runnables import Runnable, RunnableLambda
+from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda, RunnableParallel
 from langchain_core.tools import tool
 
 from examples.io_overload import ScriptedModel, demo_case
@@ -330,6 +331,10 @@ def test_cancel_sync_runnable_binding_keeps_slot_until_worker_returns(binding):
         a = asyncio.create_task(call('A'))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
+            if binding == 'sequence':
+                identity = await probe.next('A', 'work.admitted')
+                assert identity['mode'] == 'thread' and identity['client_step'] == [0]
+                assert (await probe.next('A', 'work.finished'))['status'] == 'succeeded'
             admitted = await probe.next('A', 'work.admitted')
             a.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -355,4 +360,115 @@ def test_sequence_with_native_async_model_keeps_host_loop(tmp_path, monkeypatch)
 
     # ScriptedModel checks the loop at _agenerate entry and refuses sync calls.
     monkeypatch.setattr(ScriptedModel, 'bind_tools', bind_tools)
-    asyncio.run(demo_case(tmp_path, 'model'))
+
+    async def scenario():
+        data, handles, _ = await demo_case(tmp_path, 'model')
+        async with open_reader(data) as reader:
+            for label in 'AB':
+                events = (await reader.events(handles[label].task_id, view='program')).events
+                steps = [e.payload for e in events if e.kind == 'work.finished']
+                assert [(s['client_step'], s['mode'], s['status']) for s in steps] == [
+                    ([0], 'thread', 'succeeded'), ([1], 'async', 'succeeded')]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('binding', ['model', 'sync_lambda', 'nested', 'map'])
+def test_mixed_client_cancellation_tracks_real_worker(binding, monkeypatch):
+    async def scenario():
+        host_loop = asyncio.get_running_loop()
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+        finished = asyncio.Event()
+        model_calls, loop_calls, model_starts, records = [], [], [], []
+        postprocessed = []
+        now = 0
+        monkeypatch.setattr(dispatch, 'perf_counter_ns', lambda: now)
+
+        class Trace(BaseCallbackHandler):
+            def on_chat_model_start(self, serialized, messages, *, parent_run_id, tags, **kwargs):
+                assert parent_run_id is not None and 'bound-client' in tags
+                model_starts.append(messages[0][-1].content)
+
+        class JournalProbe:
+            async def emit(self, ctx, event):
+                records.append((ctx.task_id, event))
+                if ctx.task_id == 'A' and event.kind == 'work.finished' and release.is_set():
+                    finished.set()
+
+        class MixedClient(SyncClient):
+            def bind_tools(self, tools, **kwargs):
+                async def identity(value, config: RunnableConfig):
+                    nonlocal now
+                    now += 7  # Measured adapter time must not be attributed to the model worker.
+                    assert asyncio.get_running_loop() is host_loop
+                    assert config['metadata']['fixture'] == 'mixed'
+                    loop_calls.append(value[-1].content)
+                    return value
+
+                model = RunnableLambda(self.invoke) if binding == 'sync_lambda' else self
+                model = model.bind(stop=['stop'])
+                client = RunnableLambda(identity) | model
+                if binding == 'nested':
+                    async def finish(message):
+                        assert asyncio.get_running_loop() is host_loop
+                        postprocessed.append(message.content)
+                        return message
+                    client = RunnableLambda(identity) | client.with_config(tags=['inner']) | RunnableLambda(finish)
+                if binding == 'map':
+                    client = RunnableParallel(reply=client) | RunnableLambda(lambda value: value['reply'])
+                return client.with_config(tags=['bound-client'], callbacks=[Trace()], metadata={'fixture': 'mixed'})
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                assert stop == ['stop']
+                label = messages[-1].content
+                model_calls.append((label, threading.current_thread().name))
+                if label == 'A':
+                    entered.set()
+                    assert release.wait(10)
+                    returned.set()
+                elif label == 'C':
+                    assert returned.is_set()
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content=label))])
+
+        journal = JournalProbe()
+        io = IODispatch(RuntimeLimits(1, 0), journal)
+        policies = RuntimePolicies(model_factory=lambda _: MixedClient())
+        agent = load_node_definitions(echo_definition(), policies)['reply']
+
+        def call(label):
+            return invoke_agent(agent, {'messages': [('user', label)]}, RunContext(label), journal, policies, None, io)
+
+        a = asyncio.create_task(call('A'))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            worker_start = now
+            now = worker_start + 10
+            a.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await a
+            with pytest.raises(ResourceBusy):
+                await call('B')
+            rejection, = [e for task, e in records if task == 'B']
+            assert rejection.kind == 'work.rejected' and rejection.payload['code'] == 'RESOURCE_BUSY'
+            assert [label for label, _ in model_calls] == model_starts == ['A']
+            assert loop_calls[0] == 'A' and not returned.is_set()
+            prep = [e.payload for task, e in records if task == 'A' and e.kind == 'work.finished']
+            assert [(step['mode'], step['execution_ns']) for step in prep] == [
+                ('async', 7)] * (2 if binding == 'nested' else 1)
+            admitted = [e for task, e in records if task == 'A' and e.kind == 'work.admitted'][-1]
+            paths = {'model': [1], 'sync_lambda': [1], 'nested': [1, 1], 'map': [0, 0, 1]}
+            assert admitted.payload['client_step'] == paths[binding] and admitted.payload['mode'] == 'thread'
+            assert not any(e.kind == 'work.finished' and e.work_id == admitted.work_id for _, e in records)
+            now = worker_start + 90  # Worker remained inside the gate for 80 ticks *after* cancellation.
+            release.set()
+            await asyncio.wait_for(finished.wait(), 5)
+            result, = [e for _, e in records if e.kind == 'work.finished' and e.work_id == admitted.work_id]
+            assert (result.payload['status'], result.payload['mode'], result.payload['execution_ns']) == (
+                'succeeded', 'thread', 90)
+            assert (await call('C'))['messages'][-1].content == 'C'
+            assert model_starts == ['A', 'C'] and loop_calls[-1] == 'C'
+            assert postprocessed == (['C'] if binding == 'nested' else [])
+            assert all(name.startswith('workflow-io') for _, name in model_calls)
+        finally:
+            release.set()
+            await io.close()
+    asyncio.run(asyncio.wait_for(scenario(), 15))

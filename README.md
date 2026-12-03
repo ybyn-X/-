@@ -165,4 +165,6 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 
 程序视图中按 `work_id` 对照 `work.queued`（若曾等待）、`work.admitted`、`work.finished` 或 `work.rejected`。`queue_ns` 是入队至取得名额，`dispatch_ns` 是取得名额至宿主收回结果，`execution_ns` 在实际调用客户端或工具入口测量，不是服务商端的推理时间。原生异步调用在事件循环上执行，标准同步回退走共享线程池。SQLite 的写线程不参与这组名额。
 
+对于 LangChain 的 `RunnableBinding`、`RunnableSequence` 和 `RunnableParallel` 标准委托路径，容器本身不占名额。每个实际执行的子步骤独立准入、计时；一个模型绑定调用因此可能对应多个 `work_id`。`client_step` 是组合中的子步骤位置（从零开始；并行分支按声明顺序），不保存绑定参数。区分仍在执行的工作时，按 `work_id` 对照准入和完成事件。
+
 运行 `python -m examples.io_overload`，在不使用 API 密钥的情况下分别观察异步模型和阻塞读工具的 A 执行、B 等待、C 原任务繁忙；释放 A 后 B 才进入。

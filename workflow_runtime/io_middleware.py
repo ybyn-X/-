@@ -1,21 +1,18 @@
-"""Admit one bound client invocation, never the Agent or its surrounding middleware."""
+"""Admit executable client and tool steps, not composition containers or the Agent."""
 from functools import partial
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel, SimpleChatModel
-from langchain_core.runnables import Runnable, RunnableBinding, RunnableConfig, RunnableLambda, RunnableSequence
+from langchain_core.runnables import (
+    Runnable, RunnableBinding, RunnableConfig, RunnableLambda, RunnableParallel, RunnableSequence,
+)
 from langchain_core.tools import BaseTool, StructuredTool, Tool
 
 from .dispatch import IODispatch
 from .journal import RunContext
 
 
-def _sync_model(client):
-    while isinstance(client, RunnableBinding) and type(client).ainvoke is RunnableBinding.ainvoke:
-        client = client.bound
-    if isinstance(client, RunnableSequence) and type(client).ainvoke is RunnableSequence.ainvoke:
-        # Standard sequences delegate to their steps; do not force a native async step through invoke.
-        return all(_sync_model(step) for step in client.steps)
+def _sync_model_leaf(client: Runnable) -> bool:
     if type(client).ainvoke is Runnable.ainvoke:
         return True  # Runnable's default async path submits invoke to the loop executor.
     if isinstance(client, RunnableLambda) and type(client).ainvoke is RunnableLambda.ainvoke:
@@ -31,23 +28,49 @@ def _sync_tool(tool):
     return type(tool).ainvoke in (Tool.ainvoke, StructuredTool.ainvoke) and tool.coroutine is None
 
 
+class _AdmittedClientStep(Runnable):
+    """Forward the original input, kwargs and callback config without adding a trace run."""
+
+    def __init__(self, client: Runnable, io: IODispatch, context: RunContext, path: tuple[int, ...]):
+        self.io = io
+        self.context = context
+        self.path = path
+        self.blocking = _sync_model_leaf(client)
+        self.call = client.invoke if self.blocking else client.ainvoke
+
+    def invoke(self, input, config=None, **kwargs):
+        raise NotImplementedError('Workflow I/O admission requires ainvoke')
+
+    async def ainvoke(self, input, config: RunnableConfig | None = None, **kwargs):
+        return await self.io.run(self.context, 'model', partial(self.call, input, config, **kwargs),
+                                 blocking=self.blocking, client_step=self.path)
+
+
 class IOMiddleware(AgentMiddleware):
     def __init__(self, io: IODispatch, context: RunContext, project_call_ref):
         self.io = io
         self.context = context
         self.project_call_ref = project_call_ref
 
+    def _admit_client_leaves(self, client: Runnable, path: tuple[int, ...] = ()) -> Runnable:
+        # Containers keep their own config merging, callbacks and task coordination.
+        # A container must not own a slot: its await may end before a child thread.
+        if isinstance(client, RunnableBinding) and type(client).ainvoke is RunnableBinding.ainvoke:
+            return client.model_copy(update={'bound': self._admit_client_leaves(client.bound, path)})
+        if isinstance(client, RunnableSequence) and type(client).ainvoke is RunnableSequence.ainvoke:
+            steps = [self._admit_client_leaves(step, (*path, i)) for i, step in enumerate(client.steps)]
+            return client.model_copy(update={'first': steps[0], 'middle': steps[1:-1], 'last': steps[-1]})
+        if isinstance(client, RunnableParallel) and type(client).ainvoke is RunnableParallel.ainvoke:
+            branches = {key: self._admit_client_leaves(step, (*path, i))
+                        for i, (key, step) in enumerate(client.steps__.items())}
+            return client.model_copy(update={'steps__': branches})
+
+        return _AdmittedClientStep(client, self.io, self.context, path)
+
     async def awrap_model_call(self, request, handler):
         def after_binding(bind):
             def bind_client(*args, **kwargs):
-                client = bind(*args, **kwargs)
-                blocking = _sync_model(client)
-                call = client.invoke if blocking else client.ainvoke
-
-                async def invoke(messages, config: RunnableConfig):
-                    return await self.io.run(self.context, 'model', partial(call, messages, config), blocking=blocking)
-
-                return RunnableLambda(invoke)
+                return self._admit_client_leaves(bind(*args, **kwargs))
             return bind_client
 
         # Let the provider perform its usual tool binding. Decorate the *returned*

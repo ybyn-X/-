@@ -50,9 +50,13 @@ class IODispatch:
         else:
             self._active -= 1
 
-    async def run(self, ctx: RunContext, stage: str, operation: Callable, *, blocking: bool, call_ref=None):
+    async def run(self, ctx: RunContext, stage: str, operation: Callable, *, blocking: bool,
+                  call_ref=None, client_step: tuple[int, ...] = ()):
         work_id = uuid4().hex
         fields = {'resource': 'io', 'stage': stage, 'mode': 'thread' if blocking else 'async'}
+
+        if client_step:
+            fields['client_step'] = list(client_step)
 
         async def emit(kind, **payload):
             await self.journal.emit(ctx, Event(kind, {**fields, **payload}, layer='dispatch',
