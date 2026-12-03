@@ -153,4 +153,6 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 - 用 `WorkflowDefinition` 声明输入字段（键和 JSON 值类型须完全匹配）、一个 `NodeSpec` 和最终产物选择器。两个适配器分别构造 Agent 输入、提取可持久化的 JSON 对象，不会默认保存会话历史。
 - `async with open_runtime(definitions, data_dir, limits=None, policies=RuntimePolicies(...)) as runtime:` 打开宿主。`await runtime.submit(topic, inputs, workspace_root=...)` 返回 `TaskHandle`；`get` 查已提交状态，`wait` 等执行收尾。内置文件、shell 工具要求显式提供已存在的工作目录；自定义工作区工具在主题上声明 `requires_workspace=True`。
 - `async with open_reader(data_dir) as reader:` 仅提供 `get` 和 `events`。用 `page = await reader.events(task_id, view="program", after_seq=0, limit=100)` 读取程序事件，下一页传 `page.next_after_seq`。预期调用错误可检查 `WorkflowError.code`。
-- 当前最短路径只支持单节点和程序生命周期事件，请为每个运行中的宿主使用单独的数据目录；不提供资源限流、崩溃接管或自动续跑。
+- 在同一任务内按 `(node_run_id, call_ref)` 对照两个视图：`program` 中的 `tool.result` 描述工具返回的性质或规模，`model` 中的 `model.feedback` 记录每个 `round_id` 实际进入聊天客户端的文本工具反馈。反馈事件在两种视图中有相同的 `seq`；程序专属的 `tool.error` 不等于模型收到错误。
+- `model.plan`（显式 `Plan:` / `计划：` 或 `write_todos`）和 `model.tool_choice` 是该轮输出。采集器不查询隐藏推理、工具附件或完整状态，不二次裁剪已投递反馈。凭据键值和 Bearer 标记会脱敏；对没有标签的敏感字符串，宿主可在 `RuntimePolicies(sensitive_values=(... ,))` 指定需要从证据中遮盖的字面值。
+- 当前最短路径只支持单节点，请为每个运行中的宿主使用单独的数据目录；不提供资源限流、崩溃接管或自动续跑。

@@ -1,0 +1,199 @@
+"""Compare durable evidence with the actual requests received by an offline client."""
+import asyncio
+from typing import Annotated
+
+import pytest
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.tools import InjectedToolCallId, tool
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.types import Command
+from pydantic import Field
+
+from examples.single_node_workflow import echo_definition
+from workflow_runtime import RuntimePolicies, open_reader, open_runtime
+
+CREDENTIAL = 'synthetic-private-value-97'
+HIDDEN = 'private-reasoning-not-output'
+OPAQUE = 'synthetic-unlabelled-value'
+
+
+def rows(label: str) -> str:
+    """Produce exactly 100 lines; even the three delivered lines are not log-sized."""
+    return '\n'.join([label, f'api_key={CREDENTIAL}', 'x' * 4096, *(f'undelivered-{i}' for i in range(97))])
+
+
+@tool
+def update_state(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+    """Return state control, not text that is necessarily delivered to the client."""
+    return Command(update={'messages': [ToolMessage('from command', tool_call_id=tool_call_id)]})
+
+
+def broken(label: str) -> str:
+    """Raise an operational error with a synthetic secret."""
+    if label == 'fatal':
+        raise RuntimeError(f'fatal api_key={CREDENTIAL}')
+    raise ValueError(f'recoverable api_key={CREDENTIAL}')
+
+
+class DeliveryMiddleware(AgentMiddleware):
+    async def awrap_model_call(self, request, handler):
+        label = next(m.content for m in request.messages if isinstance(m, HumanMessage))
+        if any(isinstance(m, ToolMessage) for m in request.messages):
+            if label == 'short':
+                return AIMessage(content='short-circuited')
+            if label == 'bind-failure':
+                request.model.reject_binding = True
+        messages = [m.model_copy(update={'content': '\n'.join(m.content.splitlines()[:3])})
+                    if isinstance(m, ToolMessage) else m for m in request.messages]
+        return await handler(request.override(messages=messages))
+
+
+class RecordingModel(BaseChatModel):
+    requests: list[list] = Field(default_factory=list)
+    reject_binding: bool = False
+
+    @property
+    def _llm_type(self):
+        return 'recording-model'
+
+    def bind_tools(self, tools, **kwargs):
+        if self.reject_binding:
+            raise ValueError(f'bind failed api_key={CREDENTIAL}')
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.requests.append(list(messages))
+        label = next(m.content for m in messages if isinstance(m, HumanMessage))
+        turn = len(self.requests)
+        if turn == 1 or turn == 2 and label in ('alpha', 'beta'):
+            name = 'broken' if label in ('recover', 'fatal') else 'rows'
+            if label in ('command', 'short') or turn == 2:
+                name = 'update_state'
+            call = {'name': name, 'id': f'call-{turn}', 'args': {} if name == 'update_state' else {'label': label}}
+            if label == 'todo':
+                call = {'name': 'write_todos', 'id': f'plan-{OPAQUE}',
+                        'args': {'todos': [{'content': f'collect {OPAQUE}', 'status': 'in_progress'}]}}
+            content = f'Plan: gather rows api_key={CREDENTIAL}' if label in ('alpha', 'beta') and turn == 1 else ''
+            answer = AIMessage(content=content, tool_calls=[call], additional_kwargs={'reasoning_content': HIDDEN})
+        else:
+            answer = AIMessage(content='done')
+        return ChatResult(generations=[ChatGeneration(message=answer)])
+
+
+async def read_pages(reader, task_id, view):
+    events = []
+    after = 0
+    while (page := await reader.events(task_id, view=view, after_seq=after, limit=1)).events:
+        event, = page.events
+        assert event.task_id == task_id and event.seq > after
+        events.append(event)
+        after = page.next_after_seq
+    assert tuple(events) == (await reader.events(task_id, view=view)).events
+    return events
+
+
+async def run_cases(tmp_path, labels):
+    directory = tmp_path / 'agents' / 'shipping'
+    directory.mkdir(parents=True)
+    (directory / 'SOUL.md').write_text('Use tools.', encoding='utf-8')
+    (directory / 'config.toml').write_text(
+        f'[model]\nref="{__name__}:RecordingModel"\n[tools]\nrows="{__name__}:rows"\n'
+        f'update_state="{__name__}:update_state"\nbroken="{__name__}:broken"\n'
+        f'[[middleware]]\nref="{__name__}:DeliveryMiddleware"\n'
+        '[[middleware]]\nref="middleware.tool_errors:ToolErrorMiddleware"\n'
+        '[[middleware]]\nref="langchain.agents.middleware:TodoListMiddleware"\n', encoding='utf-8')
+    models = []
+
+    def make_model(_):
+        models.append(RecordingModel())
+        return models[-1]
+
+    policies = RuntimePolicies(config_dir=tmp_path, model_factory=make_model, sensitive_values=(OPAQUE,))
+    data = tmp_path / 'data'
+    async with open_runtime([echo_definition()], data, policies=policies) as runtime:
+        handles = await asyncio.gather(*(runtime.submit('echo', {'text': label}) for label in labels))
+        await asyncio.gather(*(runtime.wait(handle.task_id) for handle in handles))
+    cases = []
+    async with open_reader(data) as reader:
+        for handle, label in zip(handles, labels, strict=True):
+            record = await reader.get(handle.task_id)
+            node, = record.nodes
+            program, model = [await read_pages(reader, handle.task_id, view) for view in ('program', 'model')]
+            client, = [m for m in models if any(isinstance(msg, HumanMessage) and msg.content == label
+                                                for msg in m.requests[0])]
+            assert not any(value in repr((record, program, model)) for value in (CREDENTIAL, OPAQUE, HIDDEN))
+            assert all(e.node_run_id == node.node_run_id for e in program + model if e.call_ref or e.round_id)
+            cases.append((record, program, model, client.requests))
+    return cases
+
+
+def test_full_result_and_repeated_trimmed_requests_by_task_and_call(tmp_path):
+    cases = asyncio.run(run_cases(tmp_path, ['alpha', 'beta']))
+    assert cases[0][0].nodes[0].node_run_id != cases[1][0].nodes[0].node_run_id
+    for label, (record, program, model, requests) in zip(('alpha', 'beta'), cases, strict=True):
+        assert record.status == 'succeeded'
+        raw, = [e for e in program if e.kind == 'tool.result' and e.call_ref == 'call-1']
+        assert raw.payload == {'tool_name': 'rows', 'result_type': 'text', 'line_count': 100}
+        assert raw.layer == 'tool' and raw.source == 'program' and not raw.model and raw.round_id == 1
+        assert 'undelivered-' not in repr(program + model)
+        feedback = [e for e in model if e.kind == 'model.feedback' and e.call_ref == raw.call_ref]
+        assert [e.round_id for e in feedback] == [2, 3]
+        for event in feedback:
+            delivered, = [m for m in requests[event.round_id - 1] if isinstance(m, ToolMessage) and m.tool_call_id == raw.call_ref]
+            assert delivered.content == '\n'.join(rows(label).splitlines()[:3])
+            assert event.payload['text'] == delivered.content.replace(CREDENTIAL, '[REDACTED]')
+            assert event in program and event.program and event.model and event.source == 'middleware'
+        plan, = [e for e in model if e.kind == 'model.plan']
+        assert plan.round_id == 1 and plan.payload == {'phase': 'output', 'summary': 'gather rows api_key=[REDACTED]'}
+
+
+@pytest.mark.parametrize(('label', 'status', 'turns'), [('short', 'succeeded', 1), ('bind-failure', 'failed', 1),
+                                                        ('command', 'succeeded', 2)])
+def test_tool_completion_is_not_delivery(tmp_path, label, status, turns):
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, [label]))
+    assert record.status == status and len(requests) == turns
+    result, = [e for e in program if e.kind == 'tool.result']
+    assert result.call_ref == 'call-1' and result.payload['result_type'] == ('text' if label == 'bind-failure' else 'command')
+    feedback = [e for e in model if e.kind == 'model.feedback']
+    assert not any(e.kind == 'model.plan' for e in model)
+    if label == 'command':
+        event, = feedback
+        assert (event.round_id, event.call_ref, event.payload['text']) == (2, result.call_ref, requests[-1][-1].content)
+    else:
+        assert feedback == []
+
+
+@pytest.mark.parametrize('label', ['recover', 'fatal'])
+def test_original_exception_is_program_only(tmp_path, label):
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, [label]))
+    error, = [e for e in program if e.kind == 'tool.error']
+    assert error.call_ref == 'call-1' and error.round_id == 1 and not error.model and error not in model
+    assert '[REDACTED]' in error.payload['detail']
+    feedback = [e for e in model if e.kind == 'model.feedback']
+    if label == 'recover':
+        assert record.status == 'succeeded' and error.payload['error_type'] == 'ValueError'
+        seen, = feedback
+        assert seen in program and seen.round_id == 2 and seen.call_ref == error.call_ref
+        assert seen.payload['text'] == requests[1][-1].content.replace(CREDENTIAL, '[REDACTED]')
+        assert seen.payload['text'] != error.payload['detail']
+    else:
+        assert record.status == 'failed' and record.failure and error.payload['error_type'] == 'RuntimeError'
+        assert feedback == [] and len(requests) == 1
+
+
+def test_explicit_todo_output_and_opaque_secret_in_reference(tmp_path):
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, ['todo']))
+    assert record.status == 'succeeded'
+    choice, = [e for e in model if e.kind == 'model.tool_choice']
+    plan, = [e for e in model if e.kind == 'model.plan']
+    seen, = [e for e in model if e.kind == 'model.feedback']
+    result, = [e for e in program if e.kind == 'tool.result']
+    assert plan.round_id == choice.round_id == 1 and seen.round_id == 2
+    assert choice.payload == {'phase': 'output', 'tool_name': 'write_todos'}
+    assert plan.payload == {'phase': 'output', 'summary': 'collect [REDACTED]'}
+    delivered = requests[1][-1]
+    assert OPAQUE in delivered.tool_call_id and OPAQUE in delivered.content
+    assert plan.call_ref == choice.call_ref == result.call_ref == seen.call_ref != delivered.tool_call_id
+    assert seen.payload == {'phase': 'input', 'text': delivered.content.replace(OPAQUE, '[REDACTED]')}

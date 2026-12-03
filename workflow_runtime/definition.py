@@ -1,6 +1,6 @@
 """Trusted, single-node topic declarations."""
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,7 @@ class WorkflowDefinition:
 class RuntimePolicies:
     config_dir: Path | None = None
     model_factory: Callable[[str], BaseChatModel] | None = None
+    sensitive_values: tuple[str, ...] = field(default=(), repr=False)
 
 
 def _check_json(value):

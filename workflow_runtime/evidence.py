@@ -1,0 +1,158 @@
+"""Node-local evidence. A tool result is not evidence of a subsequent model request."""
+from collections.abc import Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass
+from hashlib import sha256
+import re
+from uuid import UUID
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langgraph.types import Command
+
+from .journal import Event, Journal, RunContext
+
+
+# In addition to host-declared opaque values, protect common labelled credentials in
+# textual feedback. Keep the surrounding text (and line boundaries) intact.
+_CREDENTIAL = re.compile(
+    r'''(?ix)(\b(?:[\w-]*api[_-]?key|[\w-]*token|[\w-]*password|[\w-]*secret|authorization)\b'''
+    r'''["']?[^\S\r\n]*[:=][^\S\r\n]*(?:(?:bearer|basic)[^\S\r\n]+)?)'''
+    r'''(\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)''')
+_BEARER = re.compile(r'(?i)(\bbearer[ \t]+)[\w.~+/=-]+')
+_PLAN = re.compile(r'(?i)^\s*(?:plan|计划)\s*[:：]\s*(\S[^\r\n]*)')
+
+
+def _text_parts(message: BaseMessage) -> Iterator[str]:
+    if isinstance(message.content, str):
+        yield message.content
+    else:
+        for block in message.content:
+            if isinstance(block, str):
+                yield block
+            elif block.get('type') == 'text' and isinstance(block.get('text'), str):
+                yield block['text']
+
+
+@dataclass(frozen=True, repr=False)
+class EvidenceRedactor:
+    sensitive_values: tuple[str, ...]
+
+    def text(self, text: str) -> str:
+        def mask(match: re.Match) -> str:
+            # Preserve sentence punctuation after a bare value in an error message.
+            suffix = '.' if match[0].endswith('.') else ''
+            return match[1] + '[REDACTED]' + suffix
+
+        for value in sorted(self.sensitive_values, key=len, reverse=True):
+            if value:
+                text = text.replace(value, '[REDACTED]')
+        return _BEARER.sub(mask, _CREDENTIAL.sub(mask, text))
+
+    def call_ref(self, ref: str | None) -> str | None:
+        if ref is not None and self.text(ref) != ref:
+            # Preserve distinct correlations even if two IDs contain credentials.
+            return 'redacted:' + sha256(ref.encode()).hexdigest()
+        return ref
+
+
+class ModelEvidenceBoundary(AgentMiddleware):
+    """Scope client callbacks to the agent's model, not an auxiliary model in middleware."""
+
+    def __init__(self):
+        self.active = ContextVar('agent_model_boundary', default=False)
+
+    async def awrap_model_call(self, request, handler):
+        token = self.active.set(True)
+        try:
+            return await handler(request)
+        finally:
+            self.active.reset(token)
+
+
+class NodeEvidence(AsyncCallbackHandler):
+    raise_error = True  # Never confirm a run on the strength of an uncommitted observation.
+
+    def __init__(self, context: RunContext, journal: Journal, redactor: EvidenceRedactor):
+        self.context = context
+        self.journal = journal
+        self.redactor = redactor
+        self.boundary = ModelEvidenceBoundary()
+        self._tools: dict[UUID, tuple[str, str]] = {}
+        self._round = 0
+        self._requests: dict[UUID, int] = {}
+        self._call_rounds: dict[str, int] = {}
+
+    async def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
+        if not self.boundary.active.get():
+            return
+        self._round += 1
+        round_id = self._requests[run_id] = self._round
+        for batch in messages:
+            for message in batch:
+                if isinstance(message, ToolMessage):
+                    for text in _text_parts(message):
+                        await self.journal.emit(self.context, Event(
+                            'model.feedback', {'phase': 'input', 'text': self.redactor.text(text)},
+                            source='middleware', layer='model', program=True, model=True,
+                            round_id=round_id, call_ref=self.redactor.call_ref(message.tool_call_id)))
+
+    async def on_llm_error(self, error, *, run_id, **kwargs):
+        self._requests.pop(run_id, None)
+
+    async def _model_output(self, kind: str, payload: dict, round_id: int, ref: str | None = None):
+        await self.journal.emit(self.context, Event(
+            kind, {'phase': 'output', **payload}, source='middleware', layer='model',
+            program=False, model=True, round_id=round_id, call_ref=self.redactor.call_ref(ref)))
+
+    async def on_llm_end(self, response, *, run_id, **kwargs):
+        round_id = self._requests.pop(run_id, None)
+        if round_id is None:
+            return
+        for batch in response.generations:
+            for generation in batch:
+                message = getattr(generation, 'message', None)
+                if not isinstance(message, AIMessage):
+                    continue
+                for text in _text_parts(message):
+                    if match := _PLAN.match(self.redactor.text(text)):
+                        await self._model_output('model.plan', {'summary': match[1][:256]}, round_id)
+                for call in message.tool_calls:
+                    if call['id'] is not None:
+                        self._call_rounds[call['id']] = round_id
+                    await self._model_output('model.tool_choice', {'tool_name': self.redactor.text(call['name'])},
+                                             round_id, call['id'])
+                    if call['name'] == 'write_todos' and isinstance(todos := call['args'].get('todos'), list):
+                        steps = [item['content'] for item in todos if isinstance(item, dict)
+                                 and isinstance(item.get('content'), str)]
+                        if steps:
+                            summary = self.redactor.text('; '.join(steps))[:256]
+                            await self._model_output('model.plan', {'summary': summary}, round_id, call['id'])
+
+    async def on_tool_start(self, serialized, input_str, *, run_id, metadata=None, tool_call_id=None, **kwargs):
+        if tool_call_id is not None and (metadata or {}).get('langgraph_node') == 'tools':
+            self._tools[run_id] = serialized['name'], tool_call_id
+
+    async def _tool_event(self, run_id: UUID, kind: str, payload: dict):
+        if tool := self._tools.pop(run_id, None):
+            name, ref = tool
+            payload['tool_name'] = self.redactor.text(name)
+            await self.journal.emit(self.context, Event(
+                kind, payload, source='program', layer='tool', round_id=self._call_rounds.get(ref),
+                call_ref=self.redactor.call_ref(ref)))
+
+    async def on_tool_error(self, error, *, run_id, **kwargs):
+        if run_id in self._tools:
+            await self._tool_event(run_id, 'tool.error', {
+                'error_type': self.redactor.text(type(error).__name__), 'detail': self.redactor.text(str(error))[:512]})
+
+    async def on_tool_end(self, output, *, run_id, **kwargs):
+        if run_id not in self._tools:
+            return
+        if isinstance(output, ToolMessage) and isinstance(output.content, str):
+            payload = {'result_type': 'text', 'line_count': len(output.content.splitlines())}
+        else:
+            payload = {'result_type': 'command' if isinstance(output, Command) else 'blocks'}
+        kind = 'tool.error' if isinstance(output, ToolMessage) and output.status == 'error' else 'tool.result'
+        await self._tool_event(run_id, kind, payload)
