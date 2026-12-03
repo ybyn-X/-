@@ -45,6 +45,9 @@ def cpu_tool(kernel: str) -> CPUKernelTool:
         fields[name] = (annotations[name], ... if param.default is param.empty else param.default)
     config = ConfigDict(strict=True, extra='forbid', validate_default=True)
     schema = create_model(f'{function.__name__}Args', __config__=config, **fields)
+    missing = fields.keys() - schema.model_fields.keys()
+    if missing:
+        raise ValueError(f'kernel parameters missing from argument schema: {", ".join(sorted(missing))}')
     return CPUKernelTool(name=function.__name__, description=function.__doc__ or function.__name__,
                          args_schema=schema, coroutine=_unbound, kernel=kernel)
 

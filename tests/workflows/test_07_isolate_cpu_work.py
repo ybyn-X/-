@@ -262,6 +262,15 @@ def test_cpu_tool_rejects_reserved_runtime_parameter_at_registration():
         cpu_tool(f'{PROBES}:named_runtime')
 
 
+def private_count(_count: int) -> int:
+    return _count
+
+
+def test_cpu_tool_rejects_parameter_missing_from_generated_schema():
+    with pytest.raises(ValueError, match='_count'):
+        cpu_tool(f'{PROBES}:private_count')
+
+
 class MustNotTravel(Exception):
     def __reduce__(self):
         (Path(os.environ[PROBE_DIR]) / 'pickled').touch()
