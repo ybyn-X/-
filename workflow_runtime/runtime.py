@@ -10,8 +10,9 @@ from .bindings import BindingError, declared_output
 from .compiler import GraphContext, compile_workflow
 from .contracts import StoreUnavailable, TaskHandle, TaskRecord, WorkflowError
 from .definition import RuntimePolicies, WorkflowDefinition, encode_json, prepare_inputs
+from .evidence import EvidenceRedactor
 from .host import open_host_store
-from .journal import Journal, RunContext
+from .journal import Event, Journal, RunContext
 from .lifecycle import Lifecycle
 from .sqlite_store import WorkflowReader
 
@@ -80,9 +81,9 @@ class WorkflowRuntime(WorkflowReader):
             self._uncommitted.add(task_id)
 
     async def _execute(self, ctx, definition, graph, agents, inputs, workspace):
-        async def run_node(spec, prepare_input, parents):
+        async def run_node(spec, prepare_input, parents, is_join):
             node = RunContext(ctx.task_id, uuid4().hex, spec.node_key)
-            await self.lifecycle.start_node(node, parents)
+            await self.lifecycle.start_node(node, parents, is_join)
             try:
                 state = await invoke_agent(agents[spec.node_key], prepare_input(), node,
                                            self.journal, self.policies, workspace)
@@ -99,10 +100,18 @@ class WorkflowRuntime(WorkflowReader):
             await self.lifecycle.end_node(node, 'succeeded', output)
             return node.node_run_id, output
 
+        redactor = EvidenceRedactor(self.policies.sensitive_values)
+
+        async def record_edge(run_id, edge, decision):
+            await self.journal.emit(RunContext(ctx.task_id, run_id, edge.source), Event('workflow.edge', {
+                'source': edge.source, 'target': edge.target, 'selected': decision.selected,
+                'basis': redactor.text(decision.basis)[:256],
+            }))
+
         await self.lifecycle.start_task(ctx)
         try:
-            state = await graph.ainvoke({'inputs': inputs}, context=GraphContext(run_node))
-            result = definition.final_output(state['outputs'])
+            state = await graph.ainvoke({'inputs': inputs}, context=GraphContext(run_node, record_edge))
+            result = definition.final_output({key: node.output for key, node in state['completed'].items()})
             encode_json(result)
         except StoreUnavailable:
             raise

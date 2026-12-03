@@ -10,11 +10,11 @@ class BindingError(Exception):
         super().__init__(binding.name)
 
 
-def validate_bindings(definition: WorkflowDefinition, chain: tuple[NodeSpec, ...]):
-    upstream = {}
-    for node in chain:
-        if len(chain) > 1 and (node.input_bindings is None or node.output_fields is None):
-            raise ValueError(f'{node.node_key}: chains require explicit input_bindings and output_fields')
+def validate_bindings(definition: WorkflowDefinition, ancestors: dict[str, set[str]]):
+    fields_by_node = {n.node_key: n.output_fields for n in definition.nodes}
+    for node in definition.nodes:
+        if len(definition.nodes) > 1 and (node.input_bindings is None or node.output_fields is None):
+            raise ValueError(f'{node.node_key}: graphs require explicit input_bindings and output_fields')
         if node.output_fields is not None and len(set(node.output_fields)) != len(node.output_fields):
             raise ValueError(f'{node.node_key}: duplicate output field in {node.output_fields}')
         names = set()
@@ -22,8 +22,10 @@ def validate_bindings(definition: WorkflowDefinition, chain: tuple[NodeSpec, ...
         for binding in node.input_bindings or ():
             if binding.source_node is None:
                 fields = definition.input_fields
-            elif binding.source_node in upstream:
-                fields = upstream[binding.source_node]
+            elif binding.source_node in ancestors[node.node_key]:
+                fields = fields_by_node[binding.source_node]
+                if fields is None:
+                    raise ValueError(f'{binding.source_node}: graph nodes require explicit output_fields')
             else:
                 raise ValueError(f'{node.node_key}.{binding.name}: not an upstream node: {binding.source_node}')
             if binding.field not in fields:
@@ -37,7 +39,6 @@ def validate_bindings(definition: WorkflowDefinition, chain: tuple[NodeSpec, ...
                 raise ValueError(f'{node.node_key}.{name}: duplicate input needs a merge rule')
         for name in node.merge_rules.keys() - duplicates:
             raise ValueError(f'{node.node_key}.{name}: merge rule without duplicate input')
-        upstream[node.node_key] = node.output_fields
 
 
 def bind_inputs(node: NodeSpec, inputs: dict, outputs: dict[str, dict]) -> dict:
@@ -45,11 +46,13 @@ def bind_inputs(node: NodeSpec, inputs: dict, outputs: dict[str, dict]) -> dict:
         return node.input_adapter(deepcopy(inputs))
     groups = {}
     for binding in node.input_bindings:
-        source = inputs if binding.source_node is None else outputs.get(binding.source_node, {})
+        if binding.source_node is not None and binding.source_node not in outputs:
+            continue  # This statically valid ancestor did not participate on this path.
+        source = inputs if binding.source_node is None else outputs[binding.source_node]
         if binding.field not in source:
             raise BindingError(binding)
         groups.setdefault(binding.name, []).append(deepcopy(source[binding.field]))
-    selected = {name: values[0] if len(values) == 1 else node.merge_rules[name](tuple(values))
+    selected = {name: node.merge_rules[name](tuple(values)) if name in node.merge_rules else values[0]
                 for name, values in groups.items()}
     return node.input_adapter(selected)
 
