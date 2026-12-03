@@ -2,6 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+import sqlite3
 import threading
 
 import pytest
@@ -17,8 +18,10 @@ from examples.single_node_workflow import echo_definition
 from workflow_runtime import RuntimeLimits, RuntimePolicies, open_reader, open_runtime
 from workflow_runtime import dispatch
 from workflow_runtime.agent_binding import invoke_agent, load_node_definitions
+from workflow_runtime.contracts import StoreUnavailable
 from workflow_runtime.dispatch import IODispatch, ResourceBusy
 from workflow_runtime.journal import Journal, RunContext
+from workflow_runtime.sqlite_store import SQLiteStore
 
 
 @pytest.mark.parametrize(('stage', 'mode'), [('model', 'async'), ('tool', 'thread')])
@@ -472,3 +475,157 @@ def test_mixed_client_cancellation_tracks_real_worker(binding, monkeypatch):
             release.set()
             await io.close()
     asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_normal_close_drains_surviving_parallel_branch_and_last_journal_write(tmp_path, monkeypatch):
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        writing, allow_commit = asyncio.Event(), asyncio.Event()
+        closing, dispatch_closed = asyncio.Event(), asyncio.Event()
+        calls, settlement = [], []
+
+        class ParallelClient(SyncClient):
+            def bind_tools(self, tools, **kwargs):
+                async def first(value):
+                    calls.append('first')
+                    entered.set()
+                    await release.wait()
+                    return value
+
+                async def last(value):
+                    calls.append('last')
+                    return AIMessage(content='surviving result')
+
+                async def denied(value):
+                    calls.append('denied')
+                    return value
+
+                return RunnableParallel(survivor=RunnableLambda(first) | RunnableLambda(last), denied=denied)
+
+        async def host():
+            policies = RuntimePolicies(model_factory=lambda _: ParallelClient())
+            async with open_runtime([echo_definition()], tmp_path, RuntimeLimits(1, 0), policies) as rt:
+                emit, close, run = rt.journal.emit, rt.io.close, rt.io.run
+
+                async def ordered_run(*args, **kwargs):
+                    if kwargs.get('client_step') == (1,):
+                        await entered.wait()  # Compete for the real slot only after the survivor is inside.
+                    return await run(*args, **kwargs)
+
+                async def gated_emit(ctx, event, *args, **kwargs):
+                    last_finish = event.kind == 'work.finished' and event.payload['client_step'] == [0, 1]
+                    if last_finish:
+                        writing.set()
+                        await allow_commit.wait()
+                    result = await emit(ctx, event, *args, **kwargs)
+                    if last_finish:
+                        settlement.append('last.commit')
+                    return result
+
+                async def observe_close():
+                    closing.set()
+                    await close()
+                    settlement.append('dispatch.closed')
+                    dispatch_closed.set()
+
+                monkeypatch.setattr(rt.io, 'run', ordered_run)
+                monkeypatch.setattr(rt.journal, 'emit', gated_emit)
+                monkeypatch.setattr(rt.io, 'close', observe_close)
+                handle = await rt.submit('echo', {'text': 'parallel'})
+                record = await rt.wait(handle.task_id)
+                assert record.status == 'failed' and record.failure['code'] == 'RESOURCE_BUSY'
+                assert not release.is_set(), 'wait must not join the surviving sibling'
+            return record
+
+        task = asyncio.create_task(host())
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(closing.wait(), 5)
+            assert not dispatch_closed.is_set(), 'dispatch closed with admitted native work still running'
+            release.set()
+            await asyncio.wait_for(writing.wait(), 5)
+            assert not dispatch_closed.is_set(), 'dispatch closed before the last journal commit'
+        finally:
+            release.set()
+            allow_commit.set()
+            record = await asyncio.wait_for(task, 5)
+        assert calls == ['first', 'last'] and settlement == ['last.commit', 'dispatch.closed']
+        async with open_reader(tmp_path) as reader:
+            assert await reader.get(record.task_id) == record
+            events = (await reader.events(record.task_id, view='program')).events
+            work = [e for e in events if e.layer == 'dispatch']
+            admitted = {e.work_id for e in work if e.kind == 'work.admitted'}
+            finished = [e for e in work if e.kind == 'work.finished']
+            assert len(admitted) == len(finished) == 2
+            assert {e.work_id for e in finished} == admitted
+            assert [(e.payload['client_step'], e.payload['mode'], e.payload['status']) for e in finished] == [
+                ([0, 0], 'async', 'succeeded'), ([0, 1], 'async', 'succeeded')]
+            rejected, = [e for e in work if e.kind == 'work.rejected']
+            assert rejected.work_id == record.failure['work_id'] and rejected.payload['client_step'] == [1]
+    asyncio.run(asyncio.wait_for(scenario(), 20))
+
+
+@pytest.mark.parametrize('stage', ['model', 'tool'])
+@pytest.mark.parametrize('retries', [0, 1])
+def test_refused_dispatch_completion_commit_bypasses_retry_on_original_task(tmp_path, monkeypatch, stage, retries):
+    model_calls, tool_calls, refused = [], [], []
+    commit = SQLiteStore._commit
+
+    def deny_completion(self, db):
+        row = db.execute("SELECT work_id FROM events WHERE kind='work.finished' AND json_extract(payload,'$.stage')=?",
+                         (stage,)).fetchone()
+        if refused or row is None:
+            return commit(self, db)
+        refused.append(row[0])
+        def authorize(action, op, *_):
+            if (action, op) == (sqlite3.SQLITE_TRANSACTION, 'COMMIT'):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        try:
+            commit(self, db)
+        finally:
+            db.set_authorizer(None)
+
+    def shipping_fee(subtotal_yuan: int) -> str:
+        """Read the offline rate."""
+        tool_calls.append(subtotal_yuan)
+        return 'real tool result'
+
+    class CountingClient(SyncClient):
+        def _generate(self, messages, **kwargs):
+            model_calls.append(messages[-1].type)
+            answer = AIMessage(content='real model answer')
+            if stage == 'tool' and messages[-1].type == 'human':
+                answer = AIMessage(content='', tool_calls=[{'name': 'shipping_fee', 'id': 'fee-1',
+                                                            'args': {'subtotal_yuan': 7}}])
+            return ChatResult(generations=[ChatGeneration(message=answer)])
+
+    directory = tmp_path / 'agents' / 'shipping'
+    directory.mkdir(parents=True)
+    (directory / 'SOUL.md').write_text('Read the rate.')
+    (directory / 'config.toml').write_text(
+        f'[model]\nref="{__name__}:SyncClient"\n[tools]\nshipping_fee="tools.shipping:shipping_fee"\n'
+        + ''.join(f'[[middleware]]\nref="langchain.agents.middleware:{layer}RetryMiddleware"\n'
+                  f'max_retries={retries}\ninitial_delay=0\n' for layer in ['Model', 'Tool']))
+    monkeypatch.setattr('tools.shipping.shipping_fee', shipping_fee)
+    monkeypatch.setattr(SQLiteStore, '_commit', deny_completion)
+
+    async def scenario():
+        policies = RuntimePolicies(config_dir=tmp_path, model_factory=lambda _: CountingClient())
+        data = tmp_path / 'data'
+        async with open_runtime([echo_definition()], data, RuntimeLimits(1, 0), policies) as rt:
+            handle = await rt.submit('echo', {'text': 'read'})
+            for _ in range(2):
+                with pytest.raises(StoreUnavailable, match='STORE_UNAVAILABLE'):
+                    await rt.wait(handle.task_id)
+        assert model_calls == ['human'] and tool_calls == ([7] if stage == 'tool' else [])
+        work_id, = refused
+        async with open_reader(data) as reader:
+            record = await reader.get(handle.task_id)
+            assert record.status == 'running' and record.result is None and record.nodes[0].output is None
+            events = (await reader.events(handle.task_id, view='program')).events
+            assert [e.kind for e in events if e.work_id == work_id] == ['work.admitted']
+            assert not any(e.kind in ('task.succeeded', 'node.succeeded', 'model.feedback') for e in events)
+    asyncio.run(scenario())

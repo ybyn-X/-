@@ -28,7 +28,23 @@ def _sync_tool(tool):
     return type(tool).ainvoke in (Tool.ainvoke, StructuredTool.ainvoke) and tool.coroutine is None
 
 
-class _AdmittedClientStep(Runnable):
+class _AsyncClientInvocation(Runnable):
+    def invoke(self, input, config=None, **kwargs):
+        raise NotImplementedError('Workflow I/O admission requires ainvoke')
+
+
+class _ParallelClientBranch(_AsyncClientInvocation):
+    """Parallel.ainvoke can propagate a sibling's error before this branch ends."""
+
+    def __init__(self, branch: Runnable, io: IODispatch):
+        self.branch = branch
+        self.io = io
+
+    async def ainvoke(self, input, config=None, **kwargs):
+        return await self.io.start_tracked(self.branch.ainvoke(input, config, **kwargs))
+
+
+class _AdmittedClientStep(_AsyncClientInvocation):
     """Forward the original input, kwargs and callback config without adding a trace run."""
 
     def __init__(self, client: Runnable, io: IODispatch, context: RunContext, path: tuple[int, ...]):
@@ -37,9 +53,6 @@ class _AdmittedClientStep(Runnable):
         self.path = path
         self.blocking = _sync_model_leaf(client)
         self.call = client.invoke if self.blocking else client.ainvoke
-
-    def invoke(self, input, config=None, **kwargs):
-        raise NotImplementedError('Workflow I/O admission requires ainvoke')
 
     async def ainvoke(self, input, config: RunnableConfig | None = None, **kwargs):
         return await self.io.run(self.context, 'model', partial(self.call, input, config, **kwargs),
@@ -61,7 +74,7 @@ class IOMiddleware(AgentMiddleware):
             steps = [self._admit_client_leaves(step, (*path, i)) for i, step in enumerate(client.steps)]
             return client.model_copy(update={'first': steps[0], 'middle': steps[1:-1], 'last': steps[-1]})
         if isinstance(client, RunnableParallel) and type(client).ainvoke is RunnableParallel.ainvoke:
-            branches = {key: self._admit_client_leaves(step, (*path, i))
+            branches = {key: _ParallelClientBranch(self._admit_client_leaves(step, (*path, i)), self.io)
                         for i, (key, step) in enumerate(client.steps__.items())}
             return client.model_copy(update={'steps__': branches})
 

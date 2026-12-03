@@ -1,7 +1,7 @@
 """Host-loop FIFO admission, before submission to the shared blocking I/O pool."""
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -41,7 +41,7 @@ class IODispatch:
         self._pool = ThreadPoolExecutor(max_workers=limits.io_active_limit, thread_name_prefix='workflow-io')
         self._active = 0
         self._waiters: deque[asyncio.Future[int]] = deque()
-        self._collectors: set[asyncio.Task] = set()
+        self._inflight: set[asyncio.Task] = set()
 
     def _release(self):
         if self._waiters:
@@ -52,6 +52,9 @@ class IODispatch:
 
     async def run(self, ctx: RunContext, stage: str, operation: Callable, *, blocking: bool,
                   call_ref=None, client_step: tuple[int, ...] = ()):
+        return await self.start_tracked(self._admit_and_run(ctx, stage, operation, blocking, call_ref, client_step))
+
+    async def _admit_and_run(self, ctx, stage, operation, blocking, call_ref, client_step):
         work_id = uuid4().hex
         fields = {'resource': 'io', 'stage': stage, 'mode': 'thread' if blocking else 'async'}
 
@@ -124,16 +127,21 @@ class IODispatch:
             return await execute()
         # A thread cannot be stopped by cancelling its asyncio caller. The collector
         # owns the slot and the final timing record until the real result arrives.
-        collector = asyncio.create_task(execute())
-        self._collectors.add(collector)
-        collector.add_done_callback(self._collected)
-        return await asyncio.shield(collector)
+        return await asyncio.shield(self.start_tracked(execute()))
 
-    def _collected(self, collector):
-        self._collectors.discard(collector)
-        if not collector.cancelled():
-            collector.exception()  # Observe errors even when its caller stopped waiting.
+    def start_tracked(self, invocation: Coroutine) -> asyncio.Task:
+        task = asyncio.create_task(invocation)
+        self._inflight.add(task)
+        task.add_done_callback(self._settled)
+        return task
+
+    def _settled(self, task):
+        self._inflight.discard(task)
+        if not task.cancelled():
+            task.exception()  # Also observe results when the original caller has gone.
 
     async def close(self):
-        await asyncio.gather(*self._collectors, return_exceptions=True)
+        # A surviving branch can schedule its next leaf (or another branch) while draining.
+        while self._inflight:
+            await asyncio.wait(tuple(self._inflight))
         self._pool.shutdown()
