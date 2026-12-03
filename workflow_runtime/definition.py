@@ -1,4 +1,4 @@
-"""Trusted Python declarations for workflow topics and their static chains."""
+"""Trusted Python declarations for workflow topics and their static graphs."""
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import json
@@ -12,16 +12,24 @@ from .contracts import WorkflowError
 
 @dataclass(frozen=True)
 class InputBinding:
-    """Bind one required field from task inputs (source_node=None) or an upstream output."""
+    """Require a task field (source_node=None), or an output field when that ancestor participates."""
     name: str
     field: str
     source_node: str | None = None
 
 
 @dataclass(frozen=True)
+class RouteDecision:
+    """A trusted condition's selection and its brief, program-visible explanation."""
+    selected: bool
+    basis: str
+
+
+@dataclass(frozen=True)
 class EdgeSpec:
     source: str
     target: str
+    condition: Callable[[dict], RouteDecision] | None = None
 
 
 @dataclass(frozen=True)

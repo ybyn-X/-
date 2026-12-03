@@ -20,12 +20,13 @@ class Lifecycle:
                        (at, ctx.task_id))
         await self.journal.emit(ctx, Event('task.started'), transition=start)
 
-    async def start_node(self, ctx, parents):
+    async def start_node(self, ctx, parents, is_join):
         def start(db, at):
             db.execute('''INSERT INTO node_runs(task_id,node_run_id,node_key,parent_run_ids,status,started_at)
                        VALUES (?,?,?,?,'running',?)''',
                        (ctx.task_id, ctx.node_run_id, ctx.node_key, encode_json(parents), at))
-        await self.journal.emit(ctx, Event('node.started'), transition=start)
+        payload = {'node_key': ctx.node_key, 'parent_run_ids': parents, 'is_join': is_join}
+        await self.journal.emit(ctx, Event('node.started', payload), transition=start)
 
     async def end_node(self, ctx, status, output=None):
         def finish(db, at):

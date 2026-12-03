@@ -157,4 +157,10 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 - 在同一任务内按 `(node_run_id, call_ref)` 对照两个视图：`program` 中的 `tool.result` 描述工具返回的性质或规模，`model` 中的 `model.feedback` 记录每个 `round_id` 实际进入聊天客户端的文本工具反馈。反馈事件在两种视图中有相同的 `seq`；程序专属的 `tool.error` 不等于模型收到错误。
 - 命中模型缓存的请求不会产生投递证据。实际生成结束或报错后，同一轮的文本反馈在一个事务中落库；读取器不会看到只提交一半的输入。
 - `model.plan`（显式 `Plan:` / `计划：` 或 `write_todos`）和 `model.tool_choice` 是该轮输出。采集器不查询隐藏推理、工具附件或完整状态，不二次裁剪已投递反馈。凭据键值和 Bearer 标记会脱敏；对没有标签的敏感字符串，宿主可在 `RuntimePolicies(sensitive_values=(... ,))` 指定需要从证据中遮盖的字面值。
-- 工作流支持单节点或按声明绑定产物的顺序链，不提供资源限流。不支持的库版本返回 `UNSUPPORTED_STORE_VERSION`，不会自动降级或重建。
+- 工作流支持单节点、顺序链和按拓扑层并行的静态条件图，不提供资源限流。不支持的库版本返回 `UNSUPPORTED_STORE_VERSION`，不会自动降级或重建。
+
+### 离线验证条件分叉与汇合
+
+运行 `python -m examples.selected_branches`。同一张图分别选左、右、双分支或空分支；空分支由 `route → join` 直达出口。双选时两个模型都进入屏障后才放行；示例等第一个节点的成功记录已能从 SQLite 读到，再验证汇合调用数仍为零，随后反转完成顺序重跑。
+
+`EdgeSpec(source, target, condition)` 的可选条件是受信函数，只接收源节点声明产物的副本，返回 `RouteDecision(selected, basis)`。`basis` 是简短的选择依据，不应包含私有产物。在程序视图用 `workflow.edge` 的 `source`、`target`、`selected`、`basis` 查选路，用 `node.started` 的 `is_join` 和 `parent_run_ids` 查实际依赖；不要按 `seq` 推断父子关系。节点只接收本次路径上的绑定：未参与的源不交付字段，已参与的源缺字段仍报 `BINDING_ERROR`。
