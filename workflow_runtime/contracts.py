@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from typing import Any
 
+from langgraph.errors import GraphBubbleUp
+
 
 class WorkflowError(Exception):
     def __init__(self, code: str):
@@ -9,7 +11,9 @@ class WorkflowError(Exception):
         super().__init__(code)
 
 
-class StoreUnavailable(WorkflowError):
+class StoreUnavailable(WorkflowError, GraphBubbleUp):
+    """An uncommitted observation cannot be retried or converted into Agent feedback."""
+
     def __init__(self):
         super().__init__('STORE_UNAVAILABLE')
 

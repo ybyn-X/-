@@ -35,8 +35,8 @@ def _node_local_messages(inputs: dict[str, Any]) -> dict[str, Any]:
     return inputs
 
 
-async def invoke_agent(definition: AgentDefinition, inputs, context, journal, policies, workspace):
-    builder, config = model_hooks(context, journal, workspace, policies.sensitive_values)
+async def invoke_agent(definition: AgentDefinition, inputs, context, journal, policies, workspace, io=None):
+    builder, config = model_hooks(context, journal, workspace, policies.sensitive_values, io)
     model = policies.model_factory(definition.name) if policies.model_factory else None
     agent = AgentFactory(builder=builder).create_from_definition(definition, model_name=model)
     return await agent.ainvoke(_node_local_messages(inputs), config=config)

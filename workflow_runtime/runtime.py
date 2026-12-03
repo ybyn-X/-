@@ -10,6 +10,7 @@ from .bindings import BindingError, declared_output
 from .compiler import GraphContext, compile_workflow
 from .contracts import StoreUnavailable, TaskHandle, TaskRecord, WorkflowError
 from .definition import RuntimePolicies, WorkflowDefinition, encode_json, prepare_inputs
+from .dispatch import DispatchStoreUnavailable, IODispatch, ResourceBusy, RuntimeLimits
 from .evidence import EvidenceRedactor
 from .host import open_host_store
 from .journal import Event, Journal, RunContext
@@ -24,7 +25,7 @@ class NodeFailure(Exception):
 
 
 class WorkflowRuntime(WorkflowReader):
-    def __init__(self, definitions, data_dir, store, epoch, policies):
+    def __init__(self, definitions, data_dir, store, epoch, policies, limits):
         super().__init__(data_dir)
         self.policies = policies
         self.journal = Journal(store)
@@ -37,9 +38,10 @@ class WorkflowRuntime(WorkflowReader):
             load_node_definitions(definition, policies)  # reject invalid registrations before opening for submission
             self._topics[definition.topic] = definition, graph
         self._pending: dict[str, asyncio.Task] = {}
-        self._uncommitted: set[str] = set()
+        self._uncommitted: dict[str, str | None] = {}
         self._admissions: set[asyncio.Task] = set()
         self._closed = False
+        self.io = IODispatch(limits, self.journal) if limits is not None else None
 
     async def submit(self, topic: str, inputs: dict, *, workspace_root: Path | str | None = None) -> TaskHandle:
         if self._closed:
@@ -77,8 +79,9 @@ class WorkflowRuntime(WorkflowReader):
 
     def _finished(self, task_id, job):
         self._pending.pop(task_id)
-        if job.exception() is not None:
-            self._uncommitted.add(task_id)
+        error = job.exception()
+        if error is not None:
+            self._uncommitted[task_id] = error.work_id if isinstance(error, DispatchStoreUnavailable) else None
 
     async def _execute(self, ctx, definition, graph, agents, inputs, workspace):
         async def run_node(spec, prepare_input, parents, is_join):
@@ -86,13 +89,15 @@ class WorkflowRuntime(WorkflowReader):
             await self.lifecycle.start_node(node, parents, is_join)
             try:
                 state = await invoke_agent(agents[spec.node_key], prepare_input(), node,
-                                           self.journal, self.policies, workspace)
+                                           self.journal, self.policies, workspace, self.io)
                 output = declared_output(spec, state)
                 encode_json(output)
             except StoreUnavailable:
                 raise
             except Exception as exc:
                 await self.lifecycle.end_node(node, 'failed')
+                if isinstance(exc, ResourceBusy):
+                    raise NodeFailure(node, exc.code, **exc.details) from exc
                 if isinstance(exc, BindingError):
                     raise NodeFailure(node, 'BINDING_ERROR', input_name=exc.binding.name,
                                       source_node=exc.binding.source_node, field=exc.binding.field) from exc
@@ -130,8 +135,15 @@ class WorkflowRuntime(WorkflowReader):
     async def wait(self, task_id: str) -> TaskRecord:
         job = self._pending.get(task_id)
         if job is not None:
-            await asyncio.shield(job)
+            try:
+                await asyncio.shield(job)
+            except DispatchStoreUnavailable as exc:
+                self.io.write_error_reported(exc.work_id)
+                raise
         if task_id in self._uncommitted:
+            work_id = self._uncommitted[task_id]
+            if work_id is not None:
+                self.io.write_error_reported(work_id)
             raise StoreUnavailable()
         return await self.get(task_id)
 
@@ -139,16 +151,19 @@ class WorkflowRuntime(WorkflowReader):
         self._closed = True
         await asyncio.gather(*self._admissions, return_exceptions=True)
         await asyncio.gather(*self._pending.values(), return_exceptions=True)
+        if self.io is not None:
+            await self.io.close()
 
 
 @asynccontextmanager
 async def open_runtime(
-    definitions: Iterable[WorkflowDefinition], data_dir: Path | str, limits=None, policies: RuntimePolicies | None = None,
+    definitions: Iterable[WorkflowDefinition], data_dir: Path | str, limits: RuntimeLimits | None = None,
+    policies: RuntimePolicies | None = None,
 ) -> AsyncIterator[WorkflowRuntime]:
-    if limits is not None:
-        raise ValueError('resource limits are not supported')
+    if limits is not None and not isinstance(limits, RuntimeLimits):
+        raise ValueError('limits must be RuntimeLimits')
     async with open_host_store(Path(data_dir)) as (store, epoch):
-        runtime = WorkflowRuntime(definitions, data_dir, store, epoch, policies or RuntimePolicies())
+        runtime = WorkflowRuntime(definitions, data_dir, store, epoch, policies or RuntimePolicies(), limits)
         try:
             yield runtime
         finally:

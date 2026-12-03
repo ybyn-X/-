@@ -1,14 +1,18 @@
 """Node-local evidence. A tool result is not evidence of a subsequent model request."""
 from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
+from itertools import count
 import re
+from threading import Lock
 from typing import get_args
 from uuid import UUID
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.rate_limiters import BaseRateLimiter
 from langchain_core.tools import BaseTool
@@ -76,38 +80,68 @@ class EvidenceRedactor:
         return ref
 
 
-class GenerationAdmission(BaseRateLimiter):
-    """LangChain admits generation *after* a cache miss; replay never crosses this hook."""
+@dataclass
+class GenerationAdmission:
+    entered: bool = False
 
-    def __init__(self, limiter: BaseRateLimiter | None):
+
+class GenerationLimiter(BaseRateLimiter):
+    """LangChain acquires the configured limiter after cache lookup, before generation."""
+
+    def __init__(self, limiter: BaseRateLimiter | None, current: ContextVar[GenerationAdmission | None]):
         self.limiter = limiter
-        self.entered = False
+        self.current = current
+
+    def _record(self, acquired: bool) -> bool:
+        admission = self.current.get()
+        if admission is not None:
+            admission.entered = acquired
+        return acquired
 
     def acquire(self, *, blocking: bool = True) -> bool:
-        self.entered = self.limiter.acquire(blocking=blocking) if self.limiter else True
-        return self.entered
+        return self._record(self.limiter.acquire(blocking=blocking) if self.limiter else True)
 
     async def aacquire(self, *, blocking: bool = True) -> bool:
-        self.entered = await self.limiter.aacquire(blocking=blocking) if self.limiter else True
-        return self.entered
+        return self._record(await self.limiter.aacquire(blocking=blocking) if self.limiter else True)
+
+
+@dataclass
+class ObservedModel:
+    limiter: GenerationLimiter
+    users: int = 0
 
 
 class ModelEvidenceBoundary(AgentMiddleware):
-    """Scope client callbacks to the agent's model, not an auxiliary model in middleware."""
-
     def __init__(self):
         self.admission: ContextVar[GenerationAdmission | None] = ContextVar('generation_admission', default=None)
+        self._observed: dict[int, ObservedModel] = {}
+        self._lock = Lock()
 
-    async def awrap_model_call(self, request, handler):
-        model = request.model  # Node-local instance, including its provider-specific bind_tools.
-        admission = GenerationAdmission(model.rate_limiter)
-        model.rate_limiter = admission
-        token = self.admission.set(admission)
+    @contextmanager
+    def observe(self, model: BaseChatModel) -> Iterator[None]:
+        # Binding and actual invocations can overlap or finish in either order.
+        # Keep the provider instance (including its mutable state) and restore its limiter.
+        with self._lock:
+            observed = self._observed.get(id(model))
+            if observed is None:
+                observed = ObservedModel(GenerationLimiter(model.rate_limiter, self.admission))
+                self._observed[id(model)] = observed
+                model.rate_limiter = observed.limiter
+            observed.users += 1
+        token = self.admission.set(GenerationAdmission())
         try:
-            return await handler(request)
+            yield
         finally:
             self.admission.reset(token)
-            model.rate_limiter = admission.limiter
+            with self._lock:
+                observed.users -= 1
+                if not observed.users:
+                    model.rate_limiter = observed.limiter.limiter
+                    del self._observed[id(model)]
+
+    async def awrap_model_call(self, request, handler):
+        with self.observe(request.model):
+            return await handler(request)
 
 
 @dataclass
@@ -189,6 +223,7 @@ class HandledToolErrors(AgentMiddleware):
 
 
 class NodeEvidence(AsyncCallbackHandler):
+    run_inline = True  # The calling model and its post-cache limiter must inherit this request marker.
     raise_error = True  # Never confirm a run on the strength of an uncommitted observation.
 
     def __init__(self, context: RunContext, journal: Journal, redactor: EvidenceRedactor):
@@ -198,7 +233,7 @@ class NodeEvidence(AsyncCallbackHandler):
         self.boundary = ModelEvidenceBoundary()
         self.handled_errors = HandledToolErrors(self)
         self._tools: dict[UUID, tuple[str, str]] = {}
-        self._round = 0
+        self._rounds = count(1)
         self._requests: dict[UUID, PendingRequest] = {}
         self._call_rounds: dict[str, int] = {}
         self._validation_guidance: dict[str, str | None] = {}
@@ -235,12 +270,12 @@ class NodeEvidence(AsyncCallbackHandler):
                 return '[REDACTED]'
         return projected
 
-    async def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
-        admission = self.boundary.admission.get()
-        if admission is None:
+    def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
+        if self.boundary.admission.get() is None:
             return
-        self._round += 1
-        request = self._requests[run_id] = PendingRequest(self._round, admission, [])
+        admission = GenerationAdmission()
+        self.boundary.admission.set(admission)
+        request = self._requests[run_id] = PendingRequest(next(self._rounds), admission, [])
         for batch in messages:
             for message in batch:
                 if isinstance(message, ToolMessage):
