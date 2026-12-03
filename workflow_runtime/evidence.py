@@ -9,6 +9,7 @@ from uuid import UUID
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.rate_limiters import BaseRateLimiter
 from langgraph.types import Command
 
 from .journal import Event, Journal, RunContext
@@ -16,12 +17,17 @@ from .journal import Event, Journal, RunContext
 
 # In addition to host-declared opaque values, protect common labelled credentials in
 # textual feedback. Keep the surrounding text (and line boundaries) intact.
+# For a header, the scheme and all of its parameters are a single value, not
+# whitespace-delimited credentials. For a quoted field stop at its closing quote.
+_AUTHORIZATION = re.compile(
+    r'''(?ix)(\bauthorization\b["']?[ \t]*[:=][ \t]*)'''
+    r'''(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]*)''')
 _CREDENTIAL = re.compile(
-    r'''(?ix)(\b(?:[\w-]*api[_-]?key|[\w-]*token|[\w-]*password|[\w-]*secret|authorization)\b'''
+    r'''(?ix)(\b(?:[\w-]*api[_-]?key|[\w-]*token|[\w-]*password|[\w-]*secret)\b'''
     r'''["']?[^\S\r\n]*[:=][^\S\r\n]*(?:(?:bearer|basic)[^\S\r\n]+)?)'''
     r'''(\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)''')
 _BEARER = re.compile(r'(?i)(\bbearer[ \t]+)[\w.~+/=-]+')
-_PLAN = re.compile(r'(?i)^\s*(?:plan|计划)\s*[:：]\s*(\S[^\r\n]*)')
+_PLAN = re.compile(r'(?im)^[ \t]*(?:plan|计划)[ \t]*[:：]\s*(\S[^\r\n]*)')
 
 
 def _text_parts(message: BaseMessage) -> Iterator[str]:
@@ -31,7 +37,7 @@ def _text_parts(message: BaseMessage) -> Iterator[str]:
         for block in message.content:
             if isinstance(block, str):
                 yield block
-            elif block.get('type') == 'text' and isinstance(block.get('text'), str):
+            elif block.get('type') in ('text', 'text-plain') and isinstance(block.get('text'), str):
                 yield block['text']
 
 
@@ -48,6 +54,7 @@ class EvidenceRedactor:
         for value in sorted(self.sensitive_values, key=len, reverse=True):
             if value:
                 text = text.replace(value, '[REDACTED]')
+        text = _AUTHORIZATION.sub(r'\g<1>[REDACTED]', text)
         return _BEARER.sub(mask, _CREDENTIAL.sub(mask, text))
 
     def call_ref(self, ref: str | None) -> str | None:
@@ -57,18 +64,45 @@ class EvidenceRedactor:
         return ref
 
 
+class GenerationAdmission(BaseRateLimiter):
+    """LangChain admits generation *after* a cache miss; replay never crosses this hook."""
+
+    def __init__(self, limiter: BaseRateLimiter | None):
+        self.limiter = limiter
+        self.entered = False
+
+    def acquire(self, *, blocking: bool = True) -> bool:
+        self.entered = self.limiter.acquire(blocking=blocking) if self.limiter else True
+        return self.entered
+
+    async def aacquire(self, *, blocking: bool = True) -> bool:
+        self.entered = await self.limiter.aacquire(blocking=blocking) if self.limiter else True
+        return self.entered
+
+
 class ModelEvidenceBoundary(AgentMiddleware):
     """Scope client callbacks to the agent's model, not an auxiliary model in middleware."""
 
     def __init__(self):
-        self.active = ContextVar('agent_model_boundary', default=False)
+        self.admission: ContextVar[GenerationAdmission | None] = ContextVar('generation_admission', default=None)
 
     async def awrap_model_call(self, request, handler):
-        token = self.active.set(True)
+        model = request.model  # Node-local instance, including its provider-specific bind_tools.
+        admission = GenerationAdmission(model.rate_limiter)
+        model.rate_limiter = admission
+        token = self.admission.set(admission)
         try:
             return await handler(request)
         finally:
-            self.active.reset(token)
+            self.admission.reset(token)
+            model.rate_limiter = admission.limiter
+
+
+@dataclass
+class PendingRequest:
+    round_id: int
+    admission: GenerationAdmission
+    feedback: list[Event]
 
 
 class NodeEvidence(AsyncCallbackHandler):
@@ -81,25 +115,34 @@ class NodeEvidence(AsyncCallbackHandler):
         self.boundary = ModelEvidenceBoundary()
         self._tools: dict[UUID, tuple[str, str]] = {}
         self._round = 0
-        self._requests: dict[UUID, int] = {}
+        self._requests: dict[UUID, PendingRequest] = {}
         self._call_rounds: dict[str, int] = {}
 
     async def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
-        if not self.boundary.active.get():
+        admission = self.boundary.admission.get()
+        if admission is None:
             return
         self._round += 1
-        round_id = self._requests[run_id] = self._round
+        request = self._requests[run_id] = PendingRequest(self._round, admission, [])
         for batch in messages:
             for message in batch:
                 if isinstance(message, ToolMessage):
                     for text in _text_parts(message):
-                        await self.journal.emit(self.context, Event(
+                        request.feedback.append(Event(
                             'model.feedback', {'phase': 'input', 'text': self.redactor.text(text)},
                             source='middleware', layer='model', program=True, model=True,
-                            round_id=round_id, call_ref=self.redactor.call_ref(message.tool_call_id)))
+                            round_id=request.round_id, call_ref=self.redactor.call_ref(message.tool_call_id)))
+
+    async def _finish_request(self, run_id: UUID) -> int | None:
+        request = self._requests.pop(run_id, None)
+        if request is None or not request.admission.entered:
+            return None
+        if request.feedback:
+            await self.journal.emit(self.context, *request.feedback)
+        return request.round_id
 
     async def on_llm_error(self, error, *, run_id, **kwargs):
-        self._requests.pop(run_id, None)
+        await self._finish_request(run_id)
 
     async def _model_output(self, kind: str, payload: dict, round_id: int, ref: str | None = None):
         await self.journal.emit(self.context, Event(
@@ -107,7 +150,7 @@ class NodeEvidence(AsyncCallbackHandler):
             program=False, model=True, round_id=round_id, call_ref=self.redactor.call_ref(ref)))
 
     async def on_llm_end(self, response, *, run_id, **kwargs):
-        round_id = self._requests.pop(run_id, None)
+        round_id = await self._finish_request(run_id)
         if round_id is None:
             return
         for batch in response.generations:
@@ -116,7 +159,7 @@ class NodeEvidence(AsyncCallbackHandler):
                 if not isinstance(message, AIMessage):
                     continue
                 for text in _text_parts(message):
-                    if match := _PLAN.match(self.redactor.text(text)):
+                    if match := _PLAN.search(self.redactor.text(text)):
                         await self._model_output('model.plan', {'summary': match[1][:256]}, round_id)
                 for call in message.tool_calls:
                     if call['id'] is not None:

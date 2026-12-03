@@ -1,10 +1,13 @@
 """Compare durable evidence with the actual requests received by an offline client."""
 import asyncio
+from contextlib import closing
+import sqlite3
 from typing import Annotated
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.tools import InjectedToolCallId, tool
+from langchain_core.caches import InMemoryCache
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -12,7 +15,8 @@ from langgraph.types import Command
 from pydantic import Field
 
 from examples.single_node_workflow import echo_definition
-from workflow_runtime import RuntimePolicies, open_reader, open_runtime
+from workflow_runtime import RuntimePolicies, WorkflowError, open_reader, open_runtime
+from workflow_runtime.sqlite_store import DATABASE
 
 CREDENTIAL = 'synthetic-private-value-97'
 HIDDEN = 'private-reasoning-not-output'
@@ -25,13 +29,23 @@ def rows(label: str) -> str:
 
 
 @tool
-def update_state(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+def update_state(tool_call_id: Annotated[str, InjectedToolCallId], label: str = '') -> Command:
     """Return state control, not text that is necessarily delivered to the client."""
-    return Command(update={'messages': [ToolMessage('from command', tool_call_id=tool_call_id)]})
+    content = 'from command'
+    if label == 'blocks':
+        content = [{'type': 'text-plain', 'text': 'inline command text'},
+                   {'type': 'text-plain', 'url': 'https://example.invalid/private-field'},
+                   {'type': 'text-plain', 'file_id': 'private-field'},
+                   {'type': 'text-plain', 'base64': 'private-field'}]
+    elif label == 'atomic':
+        content = [{'type': 'text', 'text': 'first'}, {'type': 'text', 'text': 'second'}]
+    return Command(update={'messages': [ToolMessage(content, tool_call_id=tool_call_id)]})
 
 
 def broken(label: str) -> str:
     """Raise an operational error with a synthetic secret."""
+    if label == 'authorization':
+        raise ValueError(f'Authorization: Token {CREDENTIAL}')
     if label == 'fatal':
         raise RuntimeError(f'fatal api_key={CREDENTIAL}')
     raise ValueError(f'recoverable api_key={CREDENTIAL}')
@@ -46,7 +60,7 @@ class DeliveryMiddleware(AgentMiddleware):
             if label == 'bind-failure':
                 request.model.reject_binding = True
         messages = [m.model_copy(update={'content': '\n'.join(m.content.splitlines()[:3])})
-                    if isinstance(m, ToolMessage) else m for m in request.messages]
+                    if isinstance(m, ToolMessage) and isinstance(m.content, str) else m for m in request.messages]
         return await handler(request.override(messages=messages))
 
 
@@ -67,15 +81,15 @@ class RecordingModel(BaseChatModel):
         self.requests.append(list(messages))
         label = next(m.content for m in messages if isinstance(m, HumanMessage))
         turn = len(self.requests)
-        if turn == 1 or turn == 2 and label in ('alpha', 'beta'):
-            name = 'broken' if label in ('recover', 'fatal') else 'rows'
-            if label in ('command', 'short') or turn == 2:
+        if not any(isinstance(m, ToolMessage) for m in messages) or turn == 2 and label in ('alpha', 'beta'):
+            name = 'broken' if label in ('recover', 'fatal', 'authorization') else 'rows'
+            if label in ('command', 'short', 'atomic', 'blocks') or turn == 2:
                 name = 'update_state'
-            call = {'name': name, 'id': f'call-{turn}', 'args': {} if name == 'update_state' else {'label': label}}
+            call = {'name': name, 'id': f'call-{turn}', 'args': {'label': label}}
             if label == 'todo':
                 call = {'name': 'write_todos', 'id': f'plan-{OPAQUE}',
                         'args': {'todos': [{'content': f'collect {OPAQUE}', 'status': 'in_progress'}]}}
-            content = f'Plan: gather rows api_key={CREDENTIAL}' if label in ('alpha', 'beta') and turn == 1 else ''
+            content = f'Inventory checked.\nPlan: gather rows api_key={CREDENTIAL}' if label in ('alpha', 'beta') and turn == 1 else ''
             answer = AIMessage(content=content, tool_calls=[call], additional_kwargs={'reasoning_content': HIDDEN})
         else:
             answer = AIMessage(content='done')
@@ -94,7 +108,7 @@ async def read_pages(reader, task_id, view):
     return events
 
 
-async def run_cases(tmp_path, labels):
+def configure_agent(tmp_path):
     directory = tmp_path / 'agents' / 'shipping'
     directory.mkdir(parents=True)
     (directory / 'SOUL.md').write_text('Use tools.', encoding='utf-8')
@@ -104,6 +118,10 @@ async def run_cases(tmp_path, labels):
         f'[[middleware]]\nref="{__name__}:DeliveryMiddleware"\n'
         '[[middleware]]\nref="middleware.tool_errors:ToolErrorMiddleware"\n'
         '[[middleware]]\nref="langchain.agents.middleware:TodoListMiddleware"\n', encoding='utf-8')
+
+
+async def run_cases(tmp_path, labels):
+    configure_agent(tmp_path)
     models = []
 
     def make_model(_):
@@ -197,3 +215,72 @@ def test_explicit_todo_output_and_opaque_secret_in_reference(tmp_path):
     assert OPAQUE in delivered.tool_call_id and OPAQUE in delivered.content
     assert plan.call_ref == choice.call_ref == result.call_ref == seen.call_ref != delivered.tool_call_id
     assert seen.payload == {'phase': 'input', 'text': delivered.content.replace(OPAQUE, '[REDACTED]')}
+
+
+def test_authorization_unknown_scheme_in_error_and_delivered_feedback(tmp_path):
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, ['authorization']))
+    assert record.status == 'succeeded' and CREDENTIAL in requests[1][-1].content
+    error, = [e for e in program if e.kind == 'tool.error']
+    assert error.payload['detail'] == 'Authorization: [REDACTED]'
+    feedback, = [e for e in model if e.kind == 'model.feedback']
+    assert feedback in program and 'Authorization: [REDACTED]' in feedback.payload['text']
+
+
+def test_inline_plaintext_command_blocks_only(tmp_path):
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, ['blocks']))
+    assert record.status == 'succeeded'
+    blocks = requests[1][-1].content
+    assert blocks[0] == {'type': 'text-plain', 'text': 'inline command text'}
+    event, = [e for e in model if e.kind == 'model.feedback']
+    assert (event.round_id, event.payload['text']) == (2, blocks[0]['text'])
+    assert 'private-field' not in repr((program, model))
+
+
+def test_cache_replay_does_not_claim_client_delivery(tmp_path):
+    configure_agent(tmp_path)
+    cache = InMemoryCache()
+    clients = []
+
+    def make_model(_):
+        clients.append(RecordingModel(cache=cache))
+        return clients[-1]
+
+    async def scenario():
+        policies = RuntimePolicies(config_dir=tmp_path, model_factory=make_model)
+        async with open_runtime([echo_definition()], tmp_path, policies=policies) as runtime:
+            for _ in range(3):
+                handle = await runtime.submit('echo', {'text': 'command'})
+                record = await runtime.wait(handle.task_id)
+                assert record.status == 'succeeded' and record.result == {'answer': 'done'}
+                async with open_reader(tmp_path) as reader:
+                    model = await read_pages(reader, handle.task_id, 'model')
+                    seen = [e.payload['text'] for e in model if e.kind == 'model.feedback']
+                    delivered = [m.content for request in clients[-1].requests for m in request if isinstance(m, ToolMessage)]
+                    assert seen == delivered
+        # A replayed first turn carries cached usage metadata, so the next
+        # turn's cache key warms separately before the fully cached third task.
+        assert [len(client.requests) for client in clients] == [2, 1, 0]
+
+    asyncio.run(scenario())
+
+
+def test_second_feedback_write_failure_never_exposes_partial_round(tmp_path):
+    configure_agent(tmp_path)
+    client = RecordingModel()
+
+    async def scenario():
+        policies = RuntimePolicies(config_dir=tmp_path, model_factory=lambda _: client)
+        async with open_runtime([echo_definition()], tmp_path, policies=policies) as runtime:
+            with closing(sqlite3.connect(tmp_path / DATABASE)) as db:
+                db.execute('''CREATE TRIGGER fail_second BEFORE INSERT ON events
+                    WHEN NEW.kind='model.feedback' AND json_extract(NEW.payload, '$.text')='second'
+                    BEGIN SELECT RAISE(ABORT, 'second feedback write failed'); END''')
+            handle = await runtime.submit('echo', {'text': 'atomic'})
+            with pytest.raises(WorkflowError, match='STORE_UNAVAILABLE'):
+                await runtime.wait(handle.task_id)
+        async with open_reader(tmp_path) as reader:
+            for view in ('program', 'model'):
+                assert not any(e.kind == 'model.feedback' for e in await read_pages(reader, handle.task_id, view))
+        assert len(client.requests) == 2 and client.requests[1][-1].content[1]['text'] == 'second'
+
+    asyncio.run(scenario())

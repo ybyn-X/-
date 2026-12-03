@@ -35,19 +35,21 @@ class Journal:
     def __init__(self, store: SQLiteStore):
         self.store = store
 
-    async def emit(self, context: RunContext, event: Event, *, transition: Transition | None = None):
-        payload = encode_json(event.payload)
+    async def emit(self, context: RunContext, event: Event, *related: Event, transition: Transition | None = None):
+        """Commit related observations together; never expose part of one request."""
+        entries = [(item, encode_json(item.payload)) for item in (event, *related)]
 
         def append(db):
             at = datetime.now(timezone.utc).isoformat()
             if transition is not None:
                 transition(db, at)
-            seq, = db.execute('UPDATE tasks SET next_seq=next_seq+1 WHERE task_id=? RETURNING next_seq-1',
-                              (context.task_id,)).fetchone()
-            db.execute('''INSERT INTO events(task_id,seq,node_run_id,round_id,work_id,call_ref,
-                       source,layer,program,model,kind,at,payload) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                       (context.task_id, seq, context.node_run_id, event.round_id, event.work_id, event.call_ref,
-                        event.source, event.layer, event.program, event.model, event.kind, at, payload))
+            seq, = db.execute('UPDATE tasks SET next_seq=next_seq+? WHERE task_id=? RETURNING next_seq-?',
+                              (len(entries), context.task_id, len(entries))).fetchone()
+            db.executemany('''INSERT INTO events(task_id,seq,node_run_id,round_id,work_id,call_ref,
+                           source,layer,program,model,kind,at,payload) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                           ((context.task_id, seq + i, context.node_run_id, item.round_id, item.work_id, item.call_ref,
+                             item.source, item.layer, item.program, item.model, item.kind, at, payload)
+                            for i, (item, payload) in enumerate(entries)))
             return seq
 
         return await self.store.write(append)
