@@ -201,3 +201,11 @@ kernel = "examples.cpu_isolation:sum_squares"
 主题可在 `WorkflowDefinition(evaluator=...)` 注册 `async def evaluate(record: TaskRecord) -> str`。插件收到已提交的执行终态快照，可读取 `record.result`、`record.failure` 和 `record.nodes` 中已有的声明产物。返回值是一条可公开的文本回执；写入 `evaluation_receipt` 前会按凭据标签和 `RuntimePolicies.sensitive_values` 脱敏。独立的 JSON 和夹在文字中的 JSON 使用同一规则：凭据字段的整个值被遮盖，邻近的公开字段仍可读。遇到凭据标签但无法确定值的结束位置时，从该值起遮盖不明确的后文。
 
 未配置时 `evaluation_status` 是 `not_configured`。配置后，执行期间为 `waiting`；赢得终态事务的收尾方提交 `pending` 后才调用插件。`get` 此时已能读到执行结果，`wait` 等到回执（`succeeded`）或错误（`error`）。抛错或返回非字符串只写程序事件 `evaluation.error`（`code=EVALUATION_FAILED`），不泄露原异常、不重跑节点。新宿主把旧的未完成评估标为 `interrupted`，不补调、不虚构回执。运行 `python -m examples.terminal_evaluation` 可离线观察正常收尾、错误和崩溃接管。
+
+### 完整离线发布检查
+
+在仓库根目录运行 `python -m examples.verify_workflows_end_to_end`，无需模型密钥。一个宿主依次接收两对同主题任务。每对任务在根节点会合，每个任务的写文件和计算摘要分支也必须同时到达各自的屏障。输出列出四个任务号、汇合产物（含 `spawn` 子进程 PID）或结构化失败，以及每个任务自己的一次评估回执。
+
+`fault-report` 先收到工具的安全反馈、更正标签，再在写入节点失败；其同伴仍然完成，迟到的兄弟分支不能重写终态。宿主打开期间独立进程尝试抢锁须得到 `STORE_IN_USE`。宿主关闭后，另一个只读进程按原任务号回查产物、实际父节点和两种事件视图。退出时删除临时数据库和各自的工作区。
+
+发布门禁：`python -m pytest -q tests/workflows/test_11_verify_workflows_end_to_end.py`。同一进程连续运行两轮，并故意错配任务号和工具调用证据，确认不会误判为成功。Ubuntu / Windows 的 CI 均要求实际收集并执行此门禁。
