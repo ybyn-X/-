@@ -161,6 +161,6 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 
 ### 可选终点评估
 
-主题可在 `WorkflowDefinition(evaluator=...)` 注册 `async def evaluate(record: TaskRecord) -> str`。插件收到已提交的执行终态快照，可读取 `record.result`、`record.failure` 和 `record.nodes` 中已有的声明产物。返回值是一条可公开的文本回执；写入 `evaluation_receipt` 前会按凭据标签和 `RuntimePolicies.sensitive_values` 脱敏。
+主题可在 `WorkflowDefinition(evaluator=...)` 注册 `async def evaluate(record: TaskRecord) -> str`。插件收到已提交的执行终态快照，可读取 `record.result`、`record.failure` 和 `record.nodes` 中已有的声明产物。返回值是一条可公开的文本回执；写入 `evaluation_receipt` 前会按凭据标签和 `RuntimePolicies.sensitive_values` 脱敏。独立的 JSON 和夹在文字中的 JSON 使用同一规则：凭据字段的整个值被遮盖，邻近的公开字段仍可读。遇到凭据标签但无法确定值的结束位置时，从该值起遮盖不明确的后文。
 
 未配置时 `evaluation_status` 是 `not_configured`。配置后，执行期间为 `waiting`；赢得终态事务的收尾方提交 `pending` 后才调用插件。`get` 此时已能读到执行结果，`wait` 等到回执（`succeeded`）或错误（`error`）。抛错或返回非字符串只写程序事件 `evaluation.error`（`code=EVALUATION_FAILED`），不泄露原异常、不重跑节点。新宿主把旧的未完成评估标为 `interrupted`，不补调、不虚构回执。运行 `python -m examples.terminal_evaluation` 可离线观察正常收尾、错误和崩溃接管。

@@ -108,6 +108,53 @@ def test_multiline_json_credentials_redacted_in_durable_receipt(tmp_path, single
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('form', ['fenced', 'inline', 'quoted-prose', 'string-in-json', 'escaped-fragment',
+                                  'key-fragment', 'labelled-container', 'unterminated'])
+def test_embedded_credential_boundary_after_host_close(tmp_path, single_topic, form):
+    topic, policies, gate = single_topic
+    assert policies.sensitive_values == ()
+    gate.release.set()
+    canary = '745932'
+    document = '{"token":\n' + canary + ',"count":61,"marker":"ok"}'
+    forms = {
+        'fenced': 'public prefix\n```json\n' + document + '\n```\npublic suffix',
+        'inline': 'public prefix: ' + document + '; public suffix',
+        'quoted-prose': 'public prefix: "' + document + '"; public suffix',
+        'string-in-json': json.dumps({'note': 'public prefix: ' + document + '; public suffix'}),
+        'escaped-fragment': 'public prefix ' + json.dumps(document)[1:-1] + ' public suffix',
+        'key-fragment': 'public prefix token":\n' + canary + ', public suffix',
+        'labelled-container': 'public prefix token=\n["piece", ' + canary + '] public suffix',
+        'unterminated': 'public prefix token=\n["piece", ' + canary,
+    }
+
+    async def evaluate(record):
+        return forms[form]
+
+    async def scenario():
+        async with open_runtime([replace(topic, evaluator=evaluate)], tmp_path, policies=policies) as runtime:
+            handle = await runtime.submit('echo', {'text': 'answer'})
+            completed = await runtime.wait(handle.task_id)
+        async with open_reader(tmp_path) as reader:
+            saved = await reader.get(handle.task_id)
+            assert saved == completed and saved.status == saved.evaluation_status == 'succeeded'
+            assert saved.result == {'answer': 'answer'}
+            receipt = saved.evaluation_receipt
+            if form == 'string-in-json':
+                receipt = json.loads(receipt)['note']
+            if form == 'escaped-fragment':
+                receipt = json.loads('"' + receipt + '"')
+            private_present = canary in receipt or 'piece' in receipt
+            assert not private_present
+            assert 'public prefix' in receipt and '[REDACTED]' in receipt
+            if form != 'unterminated':
+                assert 'public suffix' in receipt
+            if form in ('fenced', 'inline', 'quoted-prose', 'string-in-json', 'escaped-fragment'):
+                public, _ = json.JSONDecoder().raw_decode(receipt[receipt.index('{'):])
+                assert public == {'token': '[REDACTED]', 'count': 61, 'marker': 'ok'}
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('mode', ['throw', 'invalid_receipt'])
 def test_plugin_errors_preserve_execution_and_do_not_log_private_details(tmp_path, single_topic, mode):
     plain, policies, gate = single_topic
