@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
 import re
+from typing import get_args
 from uuid import UUID
 
 from langchain.agents.middleware import AgentMiddleware
@@ -13,6 +14,9 @@ from langchain_core.rate_limiters import BaseRateLimiter
 from langchain_core.tools import BaseTool
 from langchain_core.tools.base import _handle_tool_error, _handle_validation_error
 from langgraph.types import Command
+from pydantic import ValidationError
+from pydantic.v1 import ValidationError as ValidationErrorV1
+from pydantic_core import ErrorType
 
 from .journal import Event, Journal, RunContext
 
@@ -29,6 +33,7 @@ _CREDENTIAL = re.compile(
     r'''["']?[^\S\r\n]*[:=][^\S\r\n]*(?:(?:bearer|basic)[^\S\r\n]+)?)'''
     r'''(\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)''')
 _BEARER = re.compile(r'(?i)(\bbearer[ \t]+)[\w.~+/=-]+')
+_BUILTIN_VALIDATION_CODES = frozenset(get_args(ErrorType))
 _PLAN = re.compile(r'(?im)^[ \t]*(?:plan|计划)[ \t]*[:：]\s*(\S[^\r\n]*)')
 
 
@@ -188,13 +193,11 @@ class NodeEvidence(AsyncCallbackHandler):
                             source='middleware', layer='model', program=True, model=True,
                             round_id=request.round_id, call_ref=self.redactor.call_ref(message.tool_call_id)))
 
-    async def _finish_request(self, run_id: UUID) -> int | None:
+    async def _finish_request(self, run_id: UUID) -> PendingRequest | None:
         request = self._requests.pop(run_id, None)
-        if request is None or not request.admission.entered:
-            return None
-        if request.feedback:
+        if request is not None and request.admission.entered and request.feedback:
             await self.journal.emit(self.context, *request.feedback)
-        return request.round_id
+        return request
 
     async def on_llm_error(self, error, *, run_id, **kwargs):
         await self._finish_request(run_id)
@@ -205,20 +208,26 @@ class NodeEvidence(AsyncCallbackHandler):
             program=False, model=True, round_id=round_id, call_ref=self.redactor.call_ref(ref)))
 
     async def on_llm_end(self, response, *, run_id, **kwargs):
-        round_id = await self._finish_request(run_id)
-        if round_id is None:
+        request = await self._finish_request(run_id)
+        if request is None:
             return
+        round_id = request.round_id
         for batch in response.generations:
             for generation in batch:
                 message = getattr(generation, 'message', None)
                 if not isinstance(message, AIMessage):
                     continue
+                # A cached choice can cause real work in this logical round without
+                # delivering inputs to, or generating outputs from, a model client.
+                for call in message.tool_calls:
+                    if call['id'] is not None:
+                        self._call_rounds[call['id']] = round_id
+                if not request.admission.entered:
+                    continue
                 for text in _text_parts(message):
                     if match := _PLAN.search(self.redactor.text(text)):
                         await self._model_output('model.plan', {'summary': match[1][:256]}, round_id)
                 for call in message.tool_calls:
-                    if call['id'] is not None:
-                        self._call_rounds[call['id']] = round_id
                     await self._model_output('model.tool_choice', {'tool_name': self.redactor.text(call['name'])},
                                              round_id, call['id'])
                     if call['name'] == 'write_todos' and isinstance(todos := call['args'].get('todos'), list):
@@ -233,6 +242,15 @@ class NodeEvidence(AsyncCallbackHandler):
             self._tools[run_id] = serialized['name'], tool_call_id
 
     def error_payload(self, error: BaseException) -> dict:
+        if isinstance(error, (ValidationError, ValidationErrorV1)):
+            # Locations can contain caller-supplied mapping keys. Only emit known
+            # structural codes, never locations, messages, inputs or custom context.
+            codes = {'validation_error'}
+            if isinstance(error, ValidationError):
+                issues = error.errors(include_input=False, include_context=False, include_url=False)
+                codes = {issue['type'] if issue['type'] in _BUILTIN_VALIDATION_CODES else 'validation_error'
+                         for issue in issues}
+            return {'error_type': 'ValidationError', 'detail': '[REDACTED]', 'validation_codes': sorted(codes)}
         return {'error_type': self.redactor.text(type(error).__name__), 'detail': self.redactor.text(str(error))[:512]}
 
     async def emit_tool_event(self, name: str, ref: str, kind: str, payload: dict):

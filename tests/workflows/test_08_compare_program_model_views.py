@@ -3,6 +3,7 @@ import asyncio
 from contextlib import closing
 import sqlite3
 from typing import Annotated
+from uuid import uuid4
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware
@@ -12,7 +13,8 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.types import Command
-from pydantic import Field
+from pydantic import AfterValidator, Field
+from pydantic_core import PydanticCustomError
 
 from examples.single_node_workflow import echo_definition
 from workflow_runtime import RuntimePolicies, WorkflowError, open_reader, open_runtime
@@ -62,8 +64,19 @@ def converted(label: str) -> str:
 converted.handle_tool_error = 'try again'
 
 
+PRIVATE_INPUT, PRIVATE_KEY, PRIVATE_CODE = (str(uuid4()) for _ in range(3))
+
+
+def positive_count(value: int) -> int:
+    if value < 1:
+        # Custom validators can put sensitive data in codes, messages and context.
+        raise PydanticCustomError(PRIVATE_CODE, 'Invalid count: {reason}', {'reason': PRIVATE_INPUT})
+    return value
+
+
 @tool
-async def require_number(quantity: int) -> str:
+async def require_number(quantity: int, api_key: int = 0,
+                         counts: dict[str, Annotated[int, AfterValidator(positive_count)]] | None = None) -> str:
     """Require a validated numeric quantity."""
     return str(quantity)
 
@@ -105,15 +118,20 @@ class RecordingModel(BaseChatModel):
             name = 'broken' if label in ('recover', 'fatal', 'authorization') else 'rows'
             if label == 'converted':
                 name = 'converted'
-            if label in ('command', 'short', 'atomic', 'blocks') or turn == 2:
+            if label in ('command', 'cached-command', 'short', 'atomic', 'blocks') or turn == 2:
                 name = 'update_state'
             call = {'name': name, 'id': f'call-{turn}', 'args': {'label': label}}
             if label == 'validation':
                 call = {'name': 'require_number', 'id': 'call-1', 'args': {'quantity': f'api_key={CREDENTIAL}'}}
+            if label == 'private-validation':
+                call = {'name': 'require_number', 'id': 'call-1',
+                        'args': {'quantity': 1, 'api_key': PRIVATE_INPUT, 'counts': {PRIVATE_KEY: 0}}}
             if label == 'todo':
                 call = {'name': 'write_todos', 'id': f'plan-{OPAQUE}',
                         'args': {'todos': [{'content': f'collect {OPAQUE}', 'status': 'in_progress'}]}}
             content = f'Inventory checked.\nPlan: gather rows api_key={CREDENTIAL}' if label in ('alpha', 'beta') and turn == 1 else ''
+            if label == 'cached-command':
+                content = 'Plan: read state'
             answer = AIMessage(content=content, tool_calls=[call], additional_kwargs={'reasoning_content': HIDDEN})
         else:
             answer = AIMessage(content='done')
@@ -145,7 +163,7 @@ def configure_agent(tmp_path):
         '[[middleware]]\nref="langchain.agents.middleware:TodoListMiddleware"\n', encoding='utf-8')
 
 
-async def run_cases(tmp_path, labels):
+async def run_cases(tmp_path, labels, *, sensitive_values=(OPAQUE,)):
     configure_agent(tmp_path)
     models = []
 
@@ -153,7 +171,7 @@ async def run_cases(tmp_path, labels):
         models.append(RecordingModel())
         return models[-1]
 
-    policies = RuntimePolicies(config_dir=tmp_path, model_factory=make_model, sensitive_values=(OPAQUE,))
+    policies = RuntimePolicies(config_dir=tmp_path, model_factory=make_model, sensitive_values=sensitive_values)
     data = tmp_path / 'data'
     async with open_runtime([echo_definition()], data, policies=policies) as runtime:
         handles = await asyncio.gather(*(runtime.submit('echo', {'text': label}) for label in labels))
@@ -286,7 +304,22 @@ def test_native_validation_handler_receives_exception_and_keeps_its_feedback(tmp
     assert requests[1][-1].content == delivered.payload['text'] == 'supply a number'
 
 
-def test_cache_replay_does_not_claim_client_delivery(tmp_path):
+def test_native_validation_error_persists_only_safe_structure(tmp_path):
+    (record, program, model, requests), = asyncio.run(run_cases(tmp_path, ['private-validation'], sensitive_values=()))
+    assert record.status == 'succeeded'
+    original, = [e for e in program if e.kind == 'tool.error']
+    delivered, = [e for e in model if e.kind == 'model.feedback']
+    assert original not in model and original.call_ref == delivered.call_ref == 'call-1'
+    assert requests[1][-1].content == delivered.payload['text'] == 'supply a number'
+    # Report only the leak verdict, never the synthetic input or stored error text.
+    leaked = any(marker in repr(item) for marker in (PRIVATE_INPUT, PRIVATE_KEY, PRIVATE_CODE)
+                 for item in (record, program, model, original.payload['detail']))
+    assert not leaked, 'validation evidence disclosed an input, dynamic key or custom code'
+    assert original.payload == {'tool_name': 'require_number', 'error_type': 'ValidationError',
+                                'detail': '[REDACTED]', 'validation_codes': ['int_parsing', 'validation_error']}
+
+
+def test_cache_replay_correlates_tool_without_claiming_client_delivery(tmp_path):
     configure_agent(tmp_path)
     cache = InMemoryCache()
     clients = []
@@ -298,18 +331,32 @@ def test_cache_replay_does_not_claim_client_delivery(tmp_path):
     async def scenario():
         policies = RuntimePolicies(config_dir=tmp_path, model_factory=make_model)
         async with open_runtime([echo_definition()], tmp_path, policies=policies) as runtime:
+            origins = []
             for _ in range(3):
-                handle = await runtime.submit('echo', {'text': 'command'})
+                handle = await runtime.submit('echo', {'text': 'cached-command'})
                 record = await runtime.wait(handle.task_id)
                 assert record.status == 'succeeded' and record.result == {'answer': 'done'}
                 async with open_reader(tmp_path) as reader:
+                    program = await read_pages(reader, handle.task_id, 'program')
+                    result, = [e for e in program if e.kind == 'tool.result']
+                    assert result.node_run_id == record.nodes[0].node_run_id and result.call_ref == 'call-1'
+                    assert result.payload == {'tool_name': 'update_state', 'result_type': 'command'}
+                    origins.append(result.round_id)
                     model = await read_pages(reader, handle.task_id, 'model')
+                    expected = []
+                    for request in clients[-1].requests:
+                        if isinstance(request[-1], ToolMessage):
+                            expected.append((2, 'model.feedback'))
+                        else:
+                            expected.extend([(1, 'model.plan'), (1, 'model.tool_choice')])
+                    assert [(e.round_id, e.kind) for e in model] == expected
                     seen = [e.payload['text'] for e in model if e.kind == 'model.feedback']
                     delivered = [m.content for request in clients[-1].requests for m in request if isinstance(m, ToolMessage)]
                     assert seen == delivered
         # A replayed first turn carries cached usage metadata, so the next
         # turn's cache key warms separately before the fully cached third task.
         assert [len(client.requests) for client in clients] == [2, 1, 0]
+        assert origins == [1, 1, 1]
 
     asyncio.run(scenario())
 
