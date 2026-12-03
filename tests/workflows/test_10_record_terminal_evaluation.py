@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import closing
 from dataclasses import replace
+import json
 import sqlite3
 
 import pytest
@@ -78,12 +79,17 @@ def test_committed_snapshot_only_winner_evaluates_and_wait_drains(tmp_path, sing
     asyncio.run(scenario())
 
 
-def test_multiline_json_credentials_redacted_in_durable_receipt(tmp_path, single_topic):
+@pytest.mark.parametrize('token,authorization', [
+    ('"synthetic-token-value"', '"synthetic-auth-value"'),
+    ('835192', '-48213.75e+4'),
+], ids=['quoted', 'numeric'])
+def test_multiline_json_credentials_redacted_in_durable_receipt(tmp_path, single_topic, token, authorization):
     topic, policies, gate = single_topic
     gate.release.set()
 
     async def evaluate(record):
-        return '{"token":\n "synthetic-token-value", "Authorization"\r\n:\r\n\t"synthetic-auth-value", "marker":"ok"}'
+        return (f'{{"token":\n {token}, "Authorization"\r\n:\r\n\t{authorization}, '
+                '"marker":"ok", "count":42, "notes":[{"api_key":{"parts":["private-fragment"]}}]}')
 
     async def scenario():
         async with open_runtime([replace(topic, evaluator=evaluate)], tmp_path, policies=policies) as runtime:
@@ -92,9 +98,12 @@ def test_multiline_json_credentials_redacted_in_durable_receipt(tmp_path, single
         async with open_reader(tmp_path) as reader:
             persisted = await reader.get(task.task_id)
             assert persisted == completed and persisted.evaluation_status == 'succeeded'
-            assert 'synthetic-token-value' not in persisted.evaluation_receipt
-            assert 'synthetic-auth-value' not in persisted.evaluation_receipt
-            assert '"marker":"ok"' in persisted.evaluation_receipt
+            assert token.strip('"') not in persisted.evaluation_receipt
+            assert authorization.strip('"') not in persisted.evaluation_receipt
+            assert json.loads(persisted.evaluation_receipt) == {
+                'token': '[REDACTED]', 'Authorization': '[REDACTED]', 'marker': 'ok', 'count': 42,
+                'notes': [{'api_key': '[REDACTED]'}],
+            }
 
     asyncio.run(scenario())
 
