@@ -9,7 +9,8 @@ from .evidence import EvidenceRedactor
 _DECODER = json.JSONDecoder()
 # Search the same boundaries in prose, fenced text, and decoded JSON strings.
 # A labelled value takes precedence over any container nested *in* that value.
-_BOUNDARY = re.compile(r'''[\[{"]|(?P<key>(?<![\w-])[\w-]+)["']?\s*[:=]\s*''')
+_BOUNDARY = re.compile(r'''(?P<escape>\\(?:["\\]|u[0-9a-fA-F]{4}))|[\[{"]|'''
+                       r'''(?P<key>(?<![\w-])[\w-]+)["']?\s*[:=]\s*''')
 _ASSIGNMENT = re.compile(r'\s*[:=]\s*')
 _MASK = '[REDACTED]'
 
@@ -40,42 +41,42 @@ def _labelled_value_end(text: str, start: int) -> int:
     return len(text)  # A decoded scalar could just be a prefix of a longer credential.
 
 
-def _public_prose(text: str, redactor: EvidenceRedactor) -> str:
-    # Resolve quoted strings only *after* finding container/field spans. A prose
-    # quote just before { could otherwise consume the opening quote of its first key.
-    parts = []
-    start = cursor = 0
-    while (quote := text.find('"', cursor)) != -1:
-        if quote > 0 and text[quote - 1] == '\\':
-            # Escaping outside a quoted string may be a serialized fragment. If
-            # it isn't decodable, there is no safe end for a concealed field.
-            parts.append(text[start:quote - 1])
-            try:
-                fragment = json.loads('"' + text[quote - 1:] + '"')
-            except json.JSONDecodeError:
-                parts.append(_MASK)
-            else:
-                parts.append(encode_json(public_receipt(fragment, redactor))[1:-1])
-            start = len(text)
-            break
+def _encloses_document(text: str) -> bool:
+    # Quoted prose can consume the opening quote of a raw key. Only commit to
+    # this interpretation if unwrapping whole layers leads to a JSON container.
+    while isinstance(text, str):
         try:
-            value, end = _DECODER.raw_decode(text, quote)
+            decoded = json.loads(text)
         except json.JSONDecodeError:
-            cursor = quote + 1
-            continue
-        projected = public_receipt(value, redactor)
-        if value != projected:
-            parts.extend((text[start:quote], encode_json(projected)))
-            start = end
-        cursor = end
-    parts.append(text[start:])
-    return redactor.text(''.join(parts))
+            try:
+                decoded = json.loads('"' + text + '"', strict=False)
+            except json.JSONDecodeError:
+                return False
+            if decoded == text:
+                return False
+        text = decoded
+    return isinstance(text, (dict, list))
+
+
+def _encoded_fragment(text: str, escape: int, redactor: EvidenceRedactor) -> str:
+    # Include the pending prefix: it may contain the start of a key whose next
+    # character is escaped. Do not project any child out of this layer first.
+    try:
+        decoded = json.loads('"' + text + '"', strict=False)
+    except json.JSONDecodeError:
+        return redactor.text(text[:escape]) + _MASK
+    public = public_receipt(decoded, redactor)
+    return text if public == decoded else encode_json(public)[1:-1]
 
 
 def public_receipt(text: str, redactor: EvidenceRedactor) -> str:
     parts = []
     start = cursor = 0
     while match := _BOUNDARY.search(text, cursor):
+        if match['escape'] is not None:
+            parts.append(_encoded_fragment(text[start:], match.start() - start, redactor))
+            start = len(text)
+            break
         key = match['key']
         if key is None:
             try:
@@ -86,11 +87,15 @@ def public_receipt(text: str, redactor: EvidenceRedactor) -> str:
                 continue
             if isinstance(document, str):
                 sep = _ASSIGNMENT.match(text, end)
-                if sep is None or not redactor.is_credential_key(document):
+                if sep is not None and redactor.is_credential_key(document):
+                    replacement = text[match.start():sep.end()] + encode_json(_MASK)
+                    end = _labelled_value_end(text, sep.end())
+                elif ((not text[:match.start()].strip() and not text[end:].strip())
+                      or ('\\' in text[match.start():end] and _encloses_document(document))):
+                    replacement = encode_json(public_receipt(document, redactor))
+                else:
                     cursor = match.end()
                     continue
-                replacement = text[match.start():sep.end()] + encode_json(_MASK)
-                end = _labelled_value_end(text, sep.end())
             else:
                 replacement = encode_json(_project(document, redactor))
         else:
@@ -99,9 +104,9 @@ def public_receipt(text: str, redactor: EvidenceRedactor) -> str:
                 continue
             end = _labelled_value_end(text, match.end())
             replacement = match[0] + _MASK
-        parts.extend((_public_prose(text[start:match.start()], redactor), replacement))
+        parts.extend((redactor.text(text[start:match.start()]), replacement))
         start = cursor = end
-    parts.append(_public_prose(text[start:], redactor))
+    parts.append(redactor.text(text[start:]))
     public = ''.join(parts)
     if any(secret and secret in public for secret in redactor.sensitive_values):
         # A host literal can span multiple JSON values or text boundaries.
