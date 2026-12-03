@@ -175,6 +175,21 @@ agent.invoke({"messages": [("user", "再解释一下规则")]}, config=config)
 
 运行 `python -m examples.io_overload`，在不使用 API 密钥的情况下分别观察异步模型和阻塞读工具的 A 执行、B 等待、C 原任务繁忙；释放 A 后 B 才进入。
 
+### 受信 CPU 工具
+
+在 Agent 的 `config.toml` 注册核函数，然后用 `RuntimeLimits(io_active_limit=1, io_queue_limit=1, cpu_active_limit=1, cpu_queue_limit=1)` 打开宿主。CPU 的默认容量为一个执行位、零个等待位；未启用 `RuntimeLimits` 时不能运行 CPU 工具。
+
+```toml
+[tools.calculate]
+kind = "factory"
+ref = "workflow_runtime.cpu_tools:cpu_tool"
+kernel = "examples.cpu_isolation:sum_squares"
+```
+
+核函数必须是可导入的同步顶层函数，使用具名、有类型注解的参数，接受并返回 JSON 值。调用方只能选择已绑定的工具并满足其参数约束，不能传入新的导入路径。工具外壳留在宿主；准入成功后才把受信目标和 JSON 参数送入 `spawn` 进程池。进程池不是安全沙箱。启动宿主的脚本请使用 `if __name__ == '__main__':` 保护入口。
+
+运行 `python -m examples.cpu_isolation`：离线模型先选择 `calculate`，另一次调用占住 I/O 位时核函数仍进入子进程。反过来，核尚未放行时独立的模型调用已完成。示例对照宿主与子进程 PID，再从原任务读回平方和 55。程序视图中 `resource="cpu"` 的 `execution_ns` 只覆盖核函数入口至返回；`dispatch_ns` 还包含进程启动、传输和收回结果。进程失联时任务失败，工作记录保留 `failure_phase` 和 `execution_missing_reason`，实际执行时间为 `null`。不重放失联工作；关闭并重新打开宿主才能使用新的进程池。
+
 ### 可选终点评估
 
 主题可在 `WorkflowDefinition(evaluator=...)` 注册 `async def evaluate(record: TaskRecord) -> str`。插件收到已提交的执行终态快照，可读取 `record.result`、`record.failure` 和 `record.nodes` 中已有的声明产物。返回值是一条可公开的文本回执；写入 `evaluation_receipt` 前会按凭据标签和 `RuntimePolicies.sensitive_values` 脱敏。独立的 JSON 和夹在文字中的 JSON 使用同一规则：凭据字段的整个值被遮盖，邻近的公开字段仍可读。遇到凭据标签但无法确定值的结束位置时，从该值起遮盖不明确的后文。

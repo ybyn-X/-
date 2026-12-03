@@ -10,7 +10,7 @@ from .bindings import BindingError, declared_output
 from .compiler import GraphContext, compile_workflow
 from .contracts import StoreUnavailable, TaskHandle, TaskRecord, WorkflowError
 from .definition import RuntimePolicies, WorkflowDefinition, encode_json, prepare_inputs
-from .dispatch import DispatchStoreUnavailable, IODispatch, ResourceBusy, RuntimeLimits
+from .dispatch import CPUDispatch, DispatchFailure, DispatchStoreUnavailable, IODispatch, RuntimeLimits
 from .evaluation import evaluate_terminal, recover_evaluations
 from .evidence import EvidenceRedactor
 from .host import open_host_store
@@ -42,6 +42,7 @@ class WorkflowRuntime(WorkflowReader):
         self._uncommitted: dict[str, str | None] = {}
         self._admissions: set[asyncio.Task] = set()
         self._closed = False
+        self.cpu = CPUDispatch(limits, self.journal) if limits is not None else None
         self.io = IODispatch(limits, self.journal) if limits is not None else None
 
     async def submit(self, topic: str, inputs: dict, *, workspace_root: Path | str | None = None) -> TaskHandle:
@@ -98,14 +99,14 @@ class WorkflowRuntime(WorkflowReader):
             await self.lifecycle.start_node(node, parents, is_join)
             try:
                 state = await invoke_agent(agents[spec.node_key], prepare_input(), node,
-                                           self.journal, self.policies, workspace, self.io)
+                                           self.journal, self.policies, workspace, self.io, self.cpu)
                 output = declared_output(spec, state)
                 encode_json(output)
             except StoreUnavailable:
                 raise
             except Exception as exc:
                 await self.lifecycle.end_node(node, 'failed')
-                if isinstance(exc, ResourceBusy):
+                if isinstance(exc, DispatchFailure):
                     raise NodeFailure(node, exc.code, **exc.details) from exc
                 if isinstance(exc, BindingError):
                     raise NodeFailure(node, 'BINDING_ERROR', input_name=exc.binding.name,
@@ -156,11 +157,13 @@ class WorkflowRuntime(WorkflowReader):
                 await asyncio.shield(job)
             except DispatchStoreUnavailable as exc:
                 self.io.write_error_reported(exc.work_id)
+                self.cpu.write_error_reported(exc.work_id)
                 raise
         if task_id in self._uncommitted:
             work_id = self._uncommitted[task_id]
             if work_id is not None:
                 self.io.write_error_reported(work_id)
+                self.cpu.write_error_reported(work_id)
             raise StoreUnavailable()
         return await self.get(task_id)
 
@@ -169,7 +172,10 @@ class WorkflowRuntime(WorkflowReader):
         await asyncio.gather(*self._admissions, return_exceptions=True)
         await asyncio.gather(*self._pending.values(), return_exceptions=True)
         if self.io is not None:
-            await self.io.close()
+            try:
+                await self.io.close()
+            finally:
+                await self.cpu.close()
 
 
 @asynccontextmanager
