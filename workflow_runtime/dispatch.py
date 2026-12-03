@@ -11,7 +11,7 @@ from uuid import uuid4
 from langgraph.errors import GraphBubbleUp
 
 from .contracts import StoreUnavailable, WorkflowError
-from .journal import Event, Journal, RunContext
+from .journal import Event, Journal, RunContext, require_committed_writes
 
 
 @dataclass(frozen=True)
@@ -68,14 +68,17 @@ class IODispatch:
         if client_step:
             fields['client_step'] = list(client_step)
 
+        def storage_failure() -> DispatchStoreUnavailable:
+            # A parallel caller can already have returned a different branch's error.
+            self._unreported_writes.add(work_id)
+            return DispatchStoreUnavailable(work_id)
+
         async def emit(kind, **payload):
             try:
                 await self.journal.emit(ctx, Event(kind, {**fields, **payload}, layer='dispatch',
                                                    work_id=work_id, call_ref=call_ref))
             except StoreUnavailable as exc:
-                # A parallel caller can already have returned a different branch's error.
-                self._unreported_writes.add(work_id)
-                raise DispatchStoreUnavailable(work_id) from exc
+                raise storage_failure() from exc
 
         arrived = perf_counter_ns()
         if self._active < self.limits.io_active_limit:
@@ -119,16 +122,20 @@ class IODispatch:
             nonlocal execution_ns
             status = 'failed'
             try:
-                if blocking:
-                    result = await asyncio.get_running_loop().run_in_executor(self._pool, copy_context().run, in_thread)
-                else:
-                    started = perf_counter_ns()
-                    try:
-                        result = await operation()
-                    finally:
-                        execution_ns = perf_counter_ns() - started
+                with require_committed_writes():
+                    if blocking:
+                        loop = asyncio.get_running_loop()
+                        result = await loop.run_in_executor(self._pool, copy_context().run, in_thread)
+                    else:
+                        started = perf_counter_ns()
+                        try:
+                            result = await operation()
+                        finally:
+                            execution_ns = perf_counter_ns() - started
                 status = 'succeeded'
                 return result
+            except StoreUnavailable as exc:
+                raise storage_failure() from exc
             finally:
                 retrieved = perf_counter_ns()
                 self._release()

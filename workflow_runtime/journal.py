@@ -1,9 +1,13 @@
 """Assign a task-local sequence in the same transaction as the state change."""
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import sqlite3
+from threading import Event as ThreadEvent
 
+from .contracts import StoreUnavailable
 from .definition import encode_json
 from .sqlite_store import SQLiteStore
 
@@ -51,10 +55,32 @@ def prepare_event_write(context: RunContext, event: Event, *related: Event,
     return append
 
 
+_write_failed: ContextVar[ThreadEvent | None] = ContextVar('write_failed', default=None)
+
+
+@contextmanager
+def require_committed_writes() -> Iterator[None]:
+    """Surface failed writes even when a client's callback runner swallows the exception."""
+    failed = ThreadEvent()
+    token = _write_failed.set(failed)
+    try:
+        yield
+    finally:
+        _write_failed.reset(token)
+        if failed.is_set():
+            raise StoreUnavailable()
+
+
 class Journal:
     def __init__(self, store: SQLiteStore):
         self.store = store
 
     async def emit(self, context: RunContext, event: Event, *related: Event, transition: Transition | None = None):
         """Commit related observations together; never expose part of one request."""
-        return await self.store.write(prepare_event_write(context, event, *related, transition=transition))
+        try:
+            return await self.store.write(prepare_event_write(context, event, *related, transition=transition))
+        except StoreUnavailable:
+            failed = _write_failed.get()
+            if failed is not None:
+                failed.set()
+            raise

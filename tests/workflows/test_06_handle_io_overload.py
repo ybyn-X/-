@@ -606,6 +606,97 @@ def test_normal_close_drains_surviving_parallel_branch_and_last_journal_write(tm
     asyncio.run(asyncio.wait_for(scenario(), 20))
 
 
+@pytest.mark.parametrize('detached', [False, True], ids=['wait', 'detached-close'])
+@pytest.mark.parametrize('mode', ['async', 'thread'])
+def test_refused_model_plan_in_admitted_work_reaches_caller(tmp_path, monkeypatch, mode, detached):
+    async def scenario():
+        entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        thread_release = threading.Event()
+        loop = asyncio.get_running_loop()
+        calls, refused = [], []
+        commit = SQLiteStore._commit
+
+        def refuse_model_plan(store, db):
+            plan = db.execute("SELECT task_id FROM events WHERE kind='model.plan'").fetchone()
+            if plan is not None and not refused:
+                refused.append(plan[0])
+                refuse_sqlite_commit(db)
+            commit(store, db)
+
+        def plan():
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content='Plan: check rate'))])
+
+        class BlockingPlanClient(SyncClient):
+            def bind_tools(self, tools, **kwargs):
+                async def denied(value):
+                    calls.append('denied')
+                    return value
+                return RunnableParallel(survivor=self, denied=denied) if detached else self
+
+            def _generate(self, messages, **kwargs):
+                calls.append('model')
+                loop.call_soon_threadsafe(entered.set)
+                assert thread_release.wait(10)
+                return plan()
+
+        class NativePlanClient(BlockingPlanClient):
+            async def _agenerate(self, messages, **kwargs):
+                calls.append('model')
+                entered.set()
+                await release.wait()
+                return plan()
+
+        monkeypatch.setattr(SQLiteStore, '_commit', refuse_model_plan)
+        client = NativePlanClient if mode == 'async' else BlockingPlanClient
+        policies = RuntimePolicies(model_factory=lambda _: client())
+        with pytest.raises(StoreUnavailable, match='STORE_UNAVAILABLE') if detached else nullcontext():
+            async with open_runtime([echo_definition()], tmp_path, RuntimeLimits(1, 0), policies) as rt:
+                emit = rt.journal.emit
+
+                async def observe_finish(ctx, event, *args, **kwargs):
+                    result = await emit(ctx, event, *args, **kwargs)
+                    if event.kind == 'work.finished':
+                        finished.set()
+                    return result
+
+                monkeypatch.setattr(rt.journal, 'emit', observe_finish)
+                handle = await rt.submit('echo', {'text': 'parallel plan'})
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    if detached:
+                        original = await asyncio.wait_for(rt.wait(handle.task_id), 5)
+                        assert original.failure['code'] == 'RESOURCE_BUSY' and not refused
+                finally:
+                    release.set()
+                    thread_release.set()
+                await asyncio.wait_for(finished.wait(), 5)
+                await rt.journal.emit(RunContext(handle.task_id), Event('control.committed'))
+                if detached:
+                    assert await rt.wait(handle.task_id) == original
+                else:
+                    for _ in range(2):
+                        with pytest.raises(StoreUnavailable, match='STORE_UNAVAILABLE'):
+                            await rt.wait(handle.task_id)
+
+                assert calls == ['model'] and refused == [handle.task_id]
+                work = (await rt.events(handle.task_id, view='program')).events
+                admission, = [e for e in work if e.kind == 'work.admitted']
+                completion, = [e for e in work if e.kind == 'work.finished']
+                assert completion.work_id == admission.work_id and completion.payload['status'] == 'failed'
+                assert completion.payload['mode'] == mode
+        async with open_reader(tmp_path) as reader:
+            record = await reader.get(handle.task_id)
+            if detached:
+                assert record == original
+            else:
+                assert record.status == 'running' and record.result is None
+            assert (await reader.events(handle.task_id, view='program')).events == work
+            assert any(e.kind == 'control.committed' for e in work)
+            model = (await reader.events(handle.task_id, view='model')).events
+            assert not any(e.kind == 'model.plan' for e in model)
+    asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
 @pytest.mark.parametrize('stage', ['model', 'tool'])
 @pytest.mark.parametrize('retries', [0, 1])
 def test_refused_dispatch_completion_commit_bypasses_retry_on_original_task(tmp_path, monkeypatch, stage, retries):
