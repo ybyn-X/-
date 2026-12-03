@@ -78,6 +78,27 @@ def test_committed_snapshot_only_winner_evaluates_and_wait_drains(tmp_path, sing
     asyncio.run(scenario())
 
 
+def test_multiline_json_credentials_redacted_in_durable_receipt(tmp_path, single_topic):
+    topic, policies, gate = single_topic
+    gate.release.set()
+
+    async def evaluate(record):
+        return '{"token":\n "synthetic-token-value", "Authorization"\r\n:\r\n\t"synthetic-auth-value", "marker":"ok"}'
+
+    async def scenario():
+        async with open_runtime([replace(topic, evaluator=evaluate)], tmp_path, policies=policies) as runtime:
+            task = await runtime.submit('echo', {'text': 'answer'})
+            completed = await runtime.wait(task.task_id)
+        async with open_reader(tmp_path) as reader:
+            persisted = await reader.get(task.task_id)
+            assert persisted == completed and persisted.evaluation_status == 'succeeded'
+            assert 'synthetic-token-value' not in persisted.evaluation_receipt
+            assert 'synthetic-auth-value' not in persisted.evaluation_receipt
+            assert '"marker":"ok"' in persisted.evaluation_receipt
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('mode', ['throw', 'invalid_receipt'])
 def test_plugin_errors_preserve_execution_and_do_not_log_private_details(tmp_path, single_topic, mode):
     plain, policies, gate = single_topic
